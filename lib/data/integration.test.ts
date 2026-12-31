@@ -119,6 +119,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     expect(proposal.ok).toBe(true);
     if (!proposal.ok) return;
     expect(sql(`select count(*) from session where course_id = '${courseA}'`)).toBe("0"); // proposes, never writes
+    expect(sql(`select status from bride where id = '${brideA}'`)).toBe("lead"); // a draft changes nothing
 
     const slots = proposal.value.proposal.slots.map((s) => ({ orderIndex: s.orderIndex, date: s.date }));
     const confirmed = await confirmSchedule({ courseId: courseA, slots, time: "18:00", location: "בית" });
@@ -283,7 +284,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     ).resolves.toStrictEqual({ ok: false });
     await expect(completeCourse(courseA, { acknowledgedOutstanding: 1000 })).resolves.toStrictEqual({ ok: false });
     await expect(reopenCourse(courseA)).resolves.toStrictEqual({ ok: false });
-    expect(sql(`select c.status || ' ' || b.status from course c join bride b on b.id = c.bride_id where c.id = '${courseA}'`)).toBe("active lead");
+    expect(sql(`select c.status || ' ' || b.status from course c join bride b on b.id = c.bride_id where c.id = '${courseA}'`)).toBe("active active");
     const curB = sql(`select id from curriculum where tenant_id = '${B}'`);
     await expect(createCourse({ brideId: brideA, curriculumId: curB })).resolves.toEqual({ ok: false, invalid: ["brideId"] });
     const paymentsBefore = sql("select count(*) from payment");
@@ -431,7 +432,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     // one of three is done
     await expect(completeCourse(courseC)).resolves.toStrictEqual({ ok: false, outstandingSessions: 2 });
     await expect(completeCourse(courseC, { acknowledgedOutstanding: 1 })).resolves.toStrictEqual({ ok: false, outstandingSessions: 2 });
-    expect(statuses()).toBe("active lead false");
+    expect(statuses()).toBe("active active false");
 
     const n = logged();
     await expect(completeCourse(courseC, { acknowledgedOutstanding: 2 })).resolves.toEqual({
@@ -453,6 +454,73 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     await expect(listed("completed")).resolves.toEqual([]);
     const screen = await getTodayScreen();
     expect(screen.risk.length + screen.onTrackCount).toBe(1);
+  });
+
+  it("confirming a schedule makes the bride active; cancelled stays, and a retry never brings her back (#68)", async () => {
+    const D = randomUUID();
+    as(D);
+    await bootstrapInstructor({ fullName: "מדריכה", phone: "050-444-4444", templates, curriculum });
+    const curId = sql(`select id from curriculum where tenant_id = '${D}'`);
+    const slots = [1, 2].map((n) => ({ orderIndex: n, date: daysFromNow(42 + n) as never }));
+    const draft = async (brideId: string) => {
+      const c = await createCourse({ brideId, curriculumId: curId });
+      if (!c.ok) throw new Error("fixture course");
+      return c.value.id;
+    };
+    const confirm = (courseId: string) => confirmSchedule({ courseId, slots, time: "18:00" });
+    const state = (courseId: string) =>
+      sql(`select c.status || ' ' || b.status || ' ' || (select count(*) from session s where s.course_id = c.id)
+           from course c join bride b on b.id = c.bride_id where c.id = '${courseId}'`);
+    const activeIds = async () => (await listBrides({ statuses: ["active"] })).map((b) => b.id);
+
+    const cases = await Promise.all(
+      (["lead", "completed", "paused", "cancelled"] as const).map(async (status) => {
+        const bride = await createBride({ firstName: "רחל", weddingDate: WEDDING as never, status });
+        if (!bride.ok) throw new Error("fixture bride");
+        return { status, brideId: bride.value.id, courseId: await draft(bride.value.id) };
+      }),
+    );
+    for (const c of cases) expect(state(c.courseId)).toBe(`draft ${c.status} 0`);
+    await expect(activeIds()).resolves.toEqual([]);
+
+    for (const { status, brideId, courseId } of cases) {
+      const after = status === "cancelled" ? "cancelled" : "active";
+      const first = await confirm(courseId);
+      expect(first).toMatchObject({ ok: true, value: { brideStatus: after } });
+      expect(state(courseId)).toBe(`active ${after} 2`);
+      expect(await confirm(courseId)).toEqual(first); // the same sessions, not new ones
+      expect(state(courseId)).toBe(`active ${after} 2`);
+      expect(
+        sql(`select count(*) from access_log where tenant_id = '${D}' and bride_id = '${brideId}' and resource = 'schedule' and action = 'update'`),
+      ).toBe("2");
+    }
+    expect((await activeIds()).sort()).toEqual(cases.slice(0, 3).map((c) => c.brideId).sort());
+
+    // Paused by hand since: a late retry leaves her. No lib/data function sets a status yet.
+    const [lead] = cases;
+    sql(`update bride set status = 'paused' where id = '${lead!.brideId}'`);
+    await expect(confirm(lead!.courseId)).resolves.toMatchObject({ ok: true, value: { brideStatus: "paused" } });
+    expect(state(lead!.courseId)).toBe("active paused 2");
+
+    // Archived by completion: the retry is refused. A NEW course brings her back, when confirmed.
+    await expect(completeCourse(lead!.courseId, { acknowledgedOutstanding: 2 })).resolves.toMatchObject({ ok: true, value: { brideArchived: true } });
+    await expect(confirm(lead!.courseId)).resolves.toStrictEqual({ ok: false });
+    expect(state(lead!.courseId)).toBe("completed completed 2");
+    const second = await draft(lead!.brideId);
+    expect(state(second)).toBe("draft completed 0");
+
+    // A double tap: one set of sessions, the same answer twice.
+    const [a, b] = await Promise.all([confirm(second), confirm(second)]);
+    expect(a).toEqual(b);
+    expect(a).toMatchObject({ ok: true, value: { brideStatus: "active" } });
+    expect(state(second)).toBe("active active 2");
+
+    // Another tenant, on a draft it could activate: refused, unlogged, unchanged.
+    const third = await draft(cases[1]!.brideId);
+    as(B);
+    await expect(confirm(third)).resolves.toStrictEqual({ ok: false });
+    expect(state(third)).toBe("draft active 0");
+    expect(sql(`select count(*) from access_log where tenant_id = '${B}'`)).toBe("0");
   });
 
   it("the access log holds identifiers only, attributed to the tenant", async () => {

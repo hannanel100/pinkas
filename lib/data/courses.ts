@@ -14,6 +14,7 @@ import {
   type ScheduleProposal,
 } from "@/lib/domain/scheduling";
 
+import { BRIDE_STATUSES, type BrideStatus } from "./brides";
 import {
   defineMutation,
   defineRead,
@@ -29,7 +30,7 @@ import {
   parseLocalTime,
 } from "./internal/clock";
 import { DataAccessError, fail } from "./internal/errors";
-import { newUuid, parseUuid, type Uuid } from "./internal/ids";
+import { parseUuid, type Uuid } from "./internal/ids";
 import {
   SNAPSHOT_VERSION,
   parseCurriculumSnapshot,
@@ -48,6 +49,7 @@ import {
   optionalStringField,
   parseDecimal,
   stringField,
+  uuidArrayField,
   uuidField,
   type Row,
 } from "./internal/values";
@@ -59,7 +61,8 @@ import {
  * The algorithm is not here. `recomputeSchedule` gathers inputs and calls
  * `proposeSchedule()` from `lib/domain/scheduling.ts` with `today` injected;
  * it writes nothing (§7.5 — "the algorithm proposes, it does not decide").
- * `confirmSchedule` writes what she confirmed.
+ * `confirmSchedule` writes what she confirmed, and makes the course and its
+ * bride active.
  *
  * `completeCourse` and `reopenCourse` close and reopen a course (G2).
  */
@@ -200,8 +203,6 @@ type ScheduleSession = {
   readonly scheduledAt: string | null;
   readonly status: (typeof SESSION_STATUSES)[number];
   readonly isPinned: boolean;
-  readonly location: string | null;
-  readonly durationMinutes: number;
 };
 
 type ScheduleCourse = {
@@ -226,7 +227,7 @@ async function loadCourse(
     .select(
       "id, status, start_date, buffer_days, snapshot_version, curriculum_snapshot, " +
         "bride!inner(id, wedding_date, deleted_at), " +
-        "session(id, order_index, scheduled_at, status, is_pinned, location, duration_minutes, deleted_at)",
+        "session(id, order_index, scheduled_at, status, is_pinned, deleted_at)",
     )
     .eq("id", courseId)
     .eq("tenant_id", tenantId)
@@ -256,8 +257,6 @@ async function loadCourse(
         scheduledAt: optionalStringField(OP, s, "scheduled_at"),
         status: enumField(OP, s, "status", SESSION_STATUSES),
         isPinned: boolField(OP, s, "is_pinned"),
-        location: optionalStringField(OP, s, "location"),
-        durationMinutes: intField(OP, s, "duration_minutes"),
       })),
   };
 }
@@ -384,25 +383,39 @@ export type ConfirmScheduleInput = {
   readonly durationMinutes?: number;
 };
 
-const CONFIRM = "session.confirm";
+export type ConfirmedSchedule = {
+  /** The sessions moved or created, in the order of the slots given. */
+  readonly sessionIds: readonly Uuid[];
+  /**
+   * The bride's status after the call. `cancelled` means the schedule was
+   * confirmed and she is still cancelled: tell the instructor, who can change it.
+   */
+  readonly brideStatus: BrideStatus;
+};
+
+const CONFIRM = "rpc.confirm_schedule";
 
 /**
- * Writes the confirmed proposal in one statement: each slot either moves the
- * planned, unpinned session already standing at that order index, or creates
- * one. Completed and pinned sessions are never touched (§7.5). A `draft`
- * course becomes `active`.
+ * Writes the confirmed proposal in one transaction (migration 0011, where the
+ * decisions below are argued). Each slot either moves the planned, unpinned
+ * session already standing at that order index, or creates one, with an id the
+ * database generates. Completed and pinned sessions are never touched (§7.5).
  *
- * New session ids are generated here, server-side, never taken from input;
- * existing ids come from her own rows as just read. Idempotent on retry: a
- * second call finds the sessions the first created and moves them instead.
+ * * **A `draft` course becomes `active`, and so does its bride** if she was a
+ *   `lead`, `completed` or `paused`. Creating the draft changes nothing.
+ * * **A `cancelled` bride is never changed.** The schedule is still confirmed;
+ *   `brideStatus: "cancelled"` is how the caller knows to say so.
+ * * **Only the call that activates the course touches the bride.** Retrying, or
+ *   confirming new dates for an active course, moves sessions and leaves her as
+ *   she is, so a bride paused or archived since is not brought back.
  *
- * The status check and the write are separate requests. If `completeCourse`
- * commits between them, these sessions land on a completed course as `planned`,
- * unacknowledged. Accepted; migration 0009 says why it is harmless on Today.
+ * A bare `{ ok: false }` is bad input, a course that is not hers, or one that is
+ * completed or cancelled. Confirmation and `completeCourse` queue on the same
+ * row, so no session lands on a course completed in between.
  */
 export const confirmSchedule = defineMutation(
   { resource: "schedule", action: "update", subjects: "per-bride" },
-  async (ctx, input: ConfirmScheduleInput): Promise<Result<{ sessionIds: Uuid[] }>> => {
+  async (ctx, input: ConfirmScheduleInput): Promise<Result<ConfirmedSchedule>> => {
     const courseId = parseUuid(input.courseId);
     const time = parseLocalTime(input.time);
     if (!courseId || !time || !Array.isArray(input.slots) || input.slots.length > 200) {
@@ -412,54 +425,38 @@ export const confirmSchedule = defineMutation(
     if (duration !== undefined && (!Number.isInteger(duration) || duration <= 0 || duration > 600)) {
       return notOk;
     }
-    const seen = new Set<number>();
-    const slots: { orderIndex: number; date: CalendarDate }[] = [];
+    const orderIndices = new Set<number>();
+    const scheduledAt: string[] = [];
     for (const slot of input.slots) {
       const date = tryParseCalendarDate(String(slot?.date));
       const idx = slot?.orderIndex;
-      if (!date || !Number.isInteger(idx) || idx < 1 || idx > 200 || seen.has(idx)) return notOk;
-      seen.add(idx);
-      slots.push({ orderIndex: idx, date });
+      if (!date || !Number.isInteger(idx) || idx < 1 || idx > 200 || orderIndices.has(idx)) {
+        return notOk;
+      }
+      orderIndices.add(idx);
+      scheduledAt.push(jerusalemTimestampLiteral(date, time));
     }
 
-    const course = await loadCourse(ctx.db, ctx.tenantId, courseId);
-    if (!course || (course.status !== "draft" && course.status !== "active")) return notOk;
-
-    const current = currentByIndex(course.sessions);
-    const location =
-      input.location === undefined ? undefined : (input.location?.trim() || null);
-    const rows = [];
-    for (const slot of slots) {
-      const existing = current.get(slot.orderIndex);
-      if (existing && (existing.status === "done" || existing.isPinned)) continue;
-      rows.push({
-        id: existing?.id ?? newUuid(),
-        tenant_id: ctx.tenantId,
-        course_id: course.id,
-        order_index: slot.orderIndex,
-        scheduled_at: jerusalemTimestampLiteral(slot.date, time),
-        status: "planned",
-        location: location === undefined ? (existing?.location ?? null) : location,
-        duration_minutes: duration ?? existing?.durationMinutes ?? 60,
-      });
+    const { data, error } = await ctx.db
+      .rpc("confirm_schedule", {
+        p_course_id: courseId,
+        p_order_indices: [...orderIndices],
+        p_scheduled_at: scheduledAt,
+        p_set_location: input.location !== undefined,
+        p_location: input.location?.trim() || null,
+        p_duration_minutes: duration ?? null,
+      })
+      .single();
+    if (error) {
+      if (error.code === "P0002") return notOk;
+      fail(CONFIRM, error);
     }
-
-    if (rows.length > 0) {
-      const { error } = await ctx.db.from("session").upsert(rows, { onConflict: "id" });
-      if (error) fail(CONFIRM, error);
-    }
-    if (course.status === "draft") {
-      const { error } = await ctx.db
-        .from("course")
-        .update({ status: "active" })
-        .eq("id", course.id)
-        .eq("tenant_id", ctx.tenantId)
-        .eq("status", "draft");
-      if (error) fail("course.activate", error);
-    }
-
-    ctx.subject(course.brideId);
-    return ok({ sessionIds: rows.map((r) => r.id) });
+    const row = asRow(CONFIRM, data);
+    ctx.subject(uuidField(CONFIRM, row, "bride_id"));
+    return ok({
+      sessionIds: uuidArrayField(CONFIRM, row, "session_ids"),
+      brideStatus: enumField(CONFIRM, row, "bride_status", BRIDE_STATUSES),
+    });
   },
 );
 

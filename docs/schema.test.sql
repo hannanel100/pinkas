@@ -3402,14 +3402,12 @@ begin
   if exists (select 1 from aclexplode(f.proacl) a where a.grantee = 0) then
     raise exception 'FAIL: PUBLIC can execute confirm_schedule';
   end if;
+  -- By privilege, not by calling it: anon also gets 42501 from inside the
+  -- function (no USAGE on schema auth), which would hide a grant.
   foreach rl in array array['anon', 'service_role'] loop
-    execute format('set local role %I', rl);
-    begin
-      perform public.confirm_schedule('68200000-0000-4000-8000-000000000001', '{}', '{}');
-      raise exception 'FAIL: % executed confirm_schedule', rl;
-    exception when insufficient_privilege then null;
-    end;
-    reset role;
+    if has_function_privilege(rl, f.oid, 'execute') is distinct from false then
+      raise exception 'FAIL: % can execute confirm_schedule', rl;
+    end if;
   end loop;
   raise notice 'PASS: #68 confirm_schedule is invoker-rights, pinned, granted only to authenticated';
 end $$;
