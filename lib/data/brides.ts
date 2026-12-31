@@ -44,8 +44,8 @@ export type SessionStatus = (typeof SESSION_STATUSES)[number];
 export const COURSE_STATUSES = ["draft", "active", "completed", "cancelled"] as const;
 export type CourseStatus = (typeof COURSE_STATUSES)[number];
 
-const PAYMENT_METHODS = ["cash", "bit", "paybox", "transfer", "check", "other"] as const;
-const PAYERS = ["bride", "family", "religious_council", "other"] as const;
+export const PAYMENT_METHODS = ["cash", "bit", "paybox", "transfer", "check", "other"] as const;
+export const PAYERS = ["bride", "family", "religious_council", "other"] as const;
 const CALENDAR_SYSTEMS = ["gregorian", "hebrew"] as const;
 
 /* ── listBrides ──────────────────────────────────────────────────────────── */

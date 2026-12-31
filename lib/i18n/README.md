@@ -6,6 +6,9 @@ Phase 1 is Hebrew only. This layer exists so copy lives outside components, and 
 *composed* from codes and operands — the database stores `risk_reason_code` and its numbers, never
 a rendered sentence (§8.3). A Hebrew literal under `app/` or `components/` is a lint error.
 
+The bride portal imports this layer, so from this repo it may import only itself and `lib/domain/`
+(invariant 5, lint-enforced).
+
 ```ts
 import { t, formatClock, formatShekels } from "@/lib/i18n";
 
