@@ -2225,3 +2225,366 @@ drop schema test37 cascade;
 -- =============================================================
 -- END #37
 -- =============================================================
+
+-- =============================================================
+-- BEGIN #11 — curriculum templates: reorder, duplicate, archive
+-- Requires migration 0008_curriculum_rpcs.sql.
+-- =============================================================
+-- Seeded as superuser. Ids: 11…a* tenant A, 11…b* tenant B.
+reset role;
+reset request.jwt.claims;
+insert into curriculum (id, tenant_id, name, description, default_session_count, default_price) values
+  ('11000000-0000-4000-8000-0000000000a1', 'a0000000-0000-4000-8000-000000000001', 'A template', 'desc', 4, 1200.50),
+  ('11000000-0000-4000-8000-0000000000b1', 'b0000000-0000-4000-8000-000000000002', 'B template', null, 2, null);
+insert into curriculum_topic (id, tenant_id, curriculum_id, order_index, title, description, estimated_minutes, deleted_at) values
+  ('11100000-0000-4000-8000-0000000000a1', 'a0000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1', 1, 'A1', 'd1', 45, null),
+  ('11100000-0000-4000-8000-0000000000a2', 'a0000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1', 2, 'A2', null, null, null),
+  -- soft-deleted, sitting between live topics: it still occupies position 3
+  ('11100000-0000-4000-8000-0000000000af', 'a0000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1', 3, 'A gone', null, null, now()),
+  ('11100000-0000-4000-8000-0000000000a3', 'a0000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1', 4, 'A3', null, 30, null),
+  ('11100000-0000-4000-8000-0000000000b1', 'b0000000-0000-4000-8000-000000000002', '11000000-0000-4000-8000-0000000000b1', 1, 'B1', null, null, null),
+  ('11100000-0000-4000-8000-0000000000b2', 'b0000000-0000-4000-8000-000000000002', '11000000-0000-4000-8000-0000000000b1', 2, 'B2', null, null, null);
+insert into course (id, tenant_id, bride_id, curriculum_id, curriculum_snapshot, status) values
+  ('11200000-0000-4000-8000-0000000000a1', 'a0000000-0000-4000-8000-000000000001',
+   'a1000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1',
+   '{"topics":[{"title":"A1"}]}', 'draft');
+
+-- Everything a tenant's curricula consist of, to the byte (updated_at too).
+create schema test11;
+grant usage on schema test11 to authenticated;
+create function test11.fingerprint(cur uuid) returns text language sql as $$
+  select (select c::text from public.curriculum c where c.id = cur) || E'\n' ||
+         (select string_agg(t::text, E'\n' order by t.id)
+            from public.curriculum_topic t where t.curriculum_id = cur)
+$$;
+create function test11.live_order(cur uuid) returns text language sql as $$
+  select string_agg(title, ',' order by order_index)
+    from public.curriculum_topic where curriculum_id = cur and deleted_at is null
+$$;
+grant execute on all functions in schema test11 to authenticated;
+create table test11.before as
+  select 'b' as what, test11.fingerprint('11000000-0000-4000-8000-0000000000b1') as v
+  union all
+  select 'course', c::text from course c where id = '11200000-0000-4000-8000-0000000000a1';
+-- Two null fingerprints would compare equal: a baseline must exist.
+alter table test11.before alter column v set not null;
+grant select, insert on test11.before to authenticated;
+
+-- ---------- shape and grants ----------
+do $$
+declare r record; n int := 0;
+begin
+  for r in
+    select p.oid, p.oid::regprocedure as fn, p.prosecdef, p.proconfig, p.prosrc
+      from pg_proc p
+     where p.pronamespace = 'public'::regnamespace
+       and p.proname in ('list_curricula','get_curriculum','create_curriculum','add_curriculum_topic',
+                         'update_curriculum_topic','reorder_curriculum_topics','duplicate_curriculum','archive_curriculum')
+  loop
+    n := n + 1;
+    if r.prosecdef then raise exception 'FAIL: % is SECURITY DEFINER', r.fn; end if;
+    if r.proconfig is null or not ('search_path=pg_catalog, pg_temp' = any (r.proconfig)) then
+      raise exception 'FAIL: % search_path is %', r.fn, r.proconfig;
+    end if;
+    if not has_function_privilege('authenticated', r.oid, 'EXECUTE') then
+      raise exception 'FAIL: authenticated cannot execute %', r.fn;
+    end if;
+    if has_function_privilege('anon', r.oid, 'EXECUTE')
+       or has_function_privilege('service_role', r.oid, 'EXECUTE') then
+      raise exception 'FAIL: anon or service_role can execute %', r.fn;
+    end if;
+    -- lib/data/ calls these unlogged (subjects "none"), which is only right
+    -- while they touch nothing but templates. search_path resolves no name in
+    -- `public`, so a relation must be written public.<name>; quoting it or
+    -- building the statement as text would hide it from that match.
+    if r.prosrc ~ '"' or r.prosrc ~* '\mexecute\M' or r.prosrc ~* '_to_xml' then
+      raise exception 'FAIL: % uses a quoted identifier or dynamic SQL', r.fn;
+    end if;
+    if exists (select 1 from regexp_matches(r.prosrc, '\mpublic\s*\.\s*(\w+)', 'gi') m
+                where lower(m[1]) not in ('curriculum', 'curriculum_topic')) then
+      raise exception 'FAIL: % reaches a relation other than curriculum/curriculum_topic', r.fn;
+    end if;
+  end loop;
+  if n <> 8 then raise exception 'FAIL: found % curriculum functions, expected 8', n; end if;
+
+  -- the constraint reorder depends on, as SDD §3.3 states it
+  if not exists (select 1 from pg_constraint where conname = 'curriculum_topic_order_uniq'
+                   and condeferrable and condeferred) then
+    raise exception 'FAIL: curriculum_topic_order_uniq is not deferrable initially deferred';
+  end if;
+  -- one FK from topic to curriculum: two would make PostgREST embeds ambiguous
+  select count(*) into n from pg_constraint
+   where conrelid = 'public.curriculum_topic'::regclass and contype = 'f'
+     and confrelid = 'public.curriculum'::regclass;
+  if n <> 1 then raise exception 'FAIL: % FKs from curriculum_topic to curriculum, expected 1', n; end if;
+  raise notice 'PASS: #11 functions are invoker, pinned, authenticated-only, and touch only templates';
+end $$;
+
+-- ---------- callers who may not execute, and a caller with no identity ----------
+set role anon;
+do $$ begin
+  perform public.list_curricula(true);
+  raise exception 'FAIL: anon executed list_curricula';
+exception when insufficient_privilege then null; end $$;
+reset role;
+set role service_role;
+do $$ begin
+  perform public.archive_curriculum('11000000-0000-4000-8000-0000000000a1');
+  raise exception 'FAIL: service_role executed archive_curriculum';
+exception when insufficient_privilege then null; end $$;
+reset role;
+set role authenticated;
+set request.jwt.claims = '{}';
+do $$
+declare q text; st text;
+begin
+  foreach q in array array[
+    $q$select create_curriculum('x')$q$,
+    $q$select add_curriculum_topic('11000000-0000-4000-8000-0000000000a1', 'x')$q$,
+    $q$select update_curriculum_topic('11100000-0000-4000-8000-0000000000a1', 'x', null, null)$q$,
+    $q$select reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', '{}')$q$,
+    $q$select duplicate_curriculum('11000000-0000-4000-8000-0000000000a1', 'x')$q$,
+    $q$select archive_curriculum('11000000-0000-4000-8000-0000000000a1')$q$]
+  loop
+    st := null;
+    begin execute q; exception when others then st := sqlstate; end;
+    if st is distinct from '28000' then raise exception 'FAIL: no JWT: % gave %', q, st; end if;
+  end loop;
+  if exists (select 1 from list_curricula(true))
+     or get_curriculum('11000000-0000-4000-8000-0000000000a1') is not null then
+    raise exception 'FAIL: a caller with no identity read a curriculum';
+  end if;
+end $$;
+
+-- ---------- reorder, as tenant A ----------
+set request.jwt.claims = '{"sub":"a0000000-0000-4000-8000-000000000001"}';
+-- autocommit: a genuine duplicate would fail at this statement's own commit
+select reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', array[
+  '11100000-0000-4000-8000-0000000000a3', '11100000-0000-4000-8000-0000000000a1',
+  '11100000-0000-4000-8000-0000000000a2']::uuid[]);
+do $$
+declare txt text; ids uuid[]; bad uuid[]; st text;
+begin
+  select string_agg(title || order_index, ',' order by order_index) into txt
+    from curriculum_topic where curriculum_id = '11000000-0000-4000-8000-0000000000a1';
+  if txt is distinct from 'A31,A12,A23,A gone4' then raise exception 'FAIL: order after reorder is %', txt; end if;
+
+  -- lists that are not exactly the live topics, each once
+  foreach txt in array array[
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2,11100000-0000-4000-8000-0000000000af}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2,11100000-0000-4000-8000-0000000000b1}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2,11100000-0000-4000-8000-0000000000a3,11100000-0000-4000-8000-0000000000b1}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2,NULL}',
+    '{}', null]
+  loop
+    st := null;
+    begin perform reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', txt::uuid[]);
+    exception when others then st := sqlstate; end;
+    if st is distinct from 'P0002' then raise exception 'FAIL: reorder with % gave %', txt, st; end if;
+  end loop;
+  if test11.live_order('11000000-0000-4000-8000-0000000000a1') is distinct from 'A3,A1,A2' then
+    raise exception 'FAIL: a refused reorder changed the order';
+  end if;
+  raise notice 'PASS: #11 reorder commits; a list that is not the live topics is refused';
+end $$;
+
+-- A genuine duplicate still fails, and only when the constraint is checked.
+begin;
+update curriculum_topic set order_index = 1 where id = '11100000-0000-4000-8000-0000000000a2';
+do $$ begin
+  set constraints curriculum_topic_order_uniq immediate;   -- the check COMMIT makes
+  raise exception 'FAIL: a duplicate order_index passed the commit-time check';
+exception when unique_violation then
+  raise notice 'PASS: #11 a genuine duplicate order_index fails at commit';
+end $$;
+rollback;
+
+-- One UPDATE, and it really does collide while running: with the same
+-- constraint made non-deferrable, the same call fails. Rolled back.
+reset role;
+begin;
+create table test11.stmts (op text);
+grant insert, select on test11.stmts to authenticated;
+create function test11.count_stmt() returns trigger language plpgsql as
+  $$ begin insert into test11.stmts values (tg_op); return null; end $$;
+create trigger test11_stmt after insert or update or delete on public.curriculum_topic
+  for each statement execute function test11.count_stmt();
+set local role authenticated;
+select reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', array[
+  '11100000-0000-4000-8000-0000000000a1', '11100000-0000-4000-8000-0000000000a2',
+  '11100000-0000-4000-8000-0000000000a3']::uuid[]);
+set constraints all immediate;
+reset role;
+do $$
+declare txt text;
+begin
+  select string_agg(op, ',') into txt from test11.stmts;
+  if txt is distinct from 'UPDATE' then raise exception 'FAIL: reorder issued [%], expected one UPDATE', txt; end if;
+end $$;
+alter table public.curriculum_topic drop constraint curriculum_topic_order_uniq;
+alter table public.curriculum_topic add constraint curriculum_topic_order_uniq unique (curriculum_id, order_index);
+set local role authenticated;
+do $$ begin
+  perform reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', array[
+    '11100000-0000-4000-8000-0000000000a3', '11100000-0000-4000-8000-0000000000a2',
+    '11100000-0000-4000-8000-0000000000a1']::uuid[]);
+  raise exception 'FAIL: the reorder never collided mid-statement, so the test above proves nothing';
+exception when unique_violation then
+  raise notice 'PASS: #11 reorder is one UPDATE that collides mid-statement and relies on the deferral';
+end $$;
+rollback;
+
+-- ---------- duplicate: independent in both directions ----------
+set role authenticated;
+insert into test11.before
+  select 'a', test11.fingerprint('11000000-0000-4000-8000-0000000000a1');
+insert into test11.before
+  select 'copy_id', duplicate_curriculum('11000000-0000-4000-8000-0000000000a1', ' A copy ')::text;
+do $$
+declare src uuid := '11000000-0000-4000-8000-0000000000a1'; dup uuid; n int; txt text; c curriculum;
+begin
+  select v::uuid into dup from test11.before where what = 'copy_id';
+  select * into c from curriculum where id = dup;
+  if c.name is distinct from 'A copy' or c.description is distinct from 'desc'
+     or c.default_session_count is distinct from 4 or c.default_price is distinct from 1200.50
+     or c.is_archived is distinct from false or c.tenant_id is distinct from auth.uid() then
+    raise exception 'FAIL: the copy is %', c;
+  end if;
+  select string_agg(concat_ws(':', order_index, title, description, estimated_minutes), ',' order by order_index)
+    into txt from curriculum_topic where curriculum_id = dup;
+  if txt is distinct from '1:A3:30,2:A1:d1:45,3:A2' then raise exception 'FAIL: copied topics are %', txt; end if;
+  select count(*) into n from curriculum_topic a join curriculum_topic b on a.id = b.id
+   where a.curriculum_id = src and b.curriculum_id = dup;
+  if n <> 0 then raise exception 'FAIL: the copy shares % topic rows', n; end if;
+end $$;
+-- edit, extend and reorder the copy: the original stays byte-identical
+do $$
+declare dup uuid; ids uuid[];
+begin
+  select v::uuid into dup from test11.before where what = 'copy_id';
+  select array_agg(id order by order_index desc) into ids from curriculum_topic where curriculum_id = dup;
+  perform update_curriculum_topic(ids[1], 'changed', 'changed', 5::smallint);
+  perform reorder_curriculum_topics(dup, ids);
+  perform add_curriculum_topic(dup, 'extra');
+  if test11.live_order(dup) is distinct from 'changed,A1,A3,extra' then
+    raise exception 'FAIL: edits to the copy gave %', test11.live_order(dup);
+  end if;
+  if test11.fingerprint('11000000-0000-4000-8000-0000000000a1') is distinct from
+     (select v from test11.before where what = 'a') then
+    raise exception 'FAIL: editing the copy changed the original';
+  end if;
+end $$;
+insert into test11.before
+  select 'copy', test11.fingerprint(v::uuid) from test11.before where what = 'copy_id';
+-- and the reverse: edit, extend, reorder and archive the original
+do $$
+declare
+  src uuid := '11000000-0000-4000-8000-0000000000a1';
+  dup uuid; v_new uuid; n int;
+begin
+  select v::uuid into dup from test11.before where what = 'copy_id';
+  v_new := add_curriculum_topic(src, ' A4 ', null, 20::smallint);
+  select order_index into n from curriculum_topic where id = v_new and title = 'A4';
+  if n is distinct from 5 then   -- after the soft-deleted topic at 4, not onto it
+    raise exception 'FAIL: a new topic landed at %, expected 5', n;
+  end if;
+  perform update_curriculum_topic('11100000-0000-4000-8000-0000000000a1', 'A1 edited', null, null);
+  perform reorder_curriculum_topics(src, array[v_new, '11100000-0000-4000-8000-0000000000a1',
+    '11100000-0000-4000-8000-0000000000a2', '11100000-0000-4000-8000-0000000000a3']::uuid[]);
+  if test11.live_order(src) is distinct from 'A4,A1 edited,A2,A3' then
+    raise exception 'FAIL: edits to the original gave %', test11.live_order(src);
+  end if;
+  if archive_curriculum(src) is distinct from src or archive_curriculum(src) is distinct from src then
+    raise exception 'FAIL: archiving is not idempotent';
+  end if;
+  if test11.fingerprint(dup) is distinct from (select v from test11.before where what = 'copy') then
+    raise exception 'FAIL: editing or archiving the original changed the copy';
+  end if;
+  raise notice 'PASS: #11 a duplicate and its original are independent in both directions';
+
+  -- ---------- archive: hidden from the default list, readable, provenance kept ----------
+  if exists (select 1 from list_curricula() l where l.id = src)
+     or not exists (select 1 from list_curricula(true) l where l.id = src and l.is_archived and l.topic_count = 4) then
+    raise exception 'FAIL: the archived curriculum is listed wrongly';
+  end if;
+  if get_curriculum(src) ->> 'is_archived' is distinct from 'true'
+     or get_curriculum(src) ->> 'default_price' is distinct from '1200.50'
+     or get_curriculum(src) #>> '{topics,1,title}' is distinct from 'A1 edited' then
+    raise exception 'FAIL: the archived curriculum reads as %', get_curriculum(src);
+  end if;
+  if (select c::text from course c where id = '11200000-0000-4000-8000-0000000000a1')
+     is distinct from (select v from test11.before where what = 'course') then
+    raise exception 'FAIL: editing or archiving a curriculum changed a course taught from it';
+  end if;
+  select count(*) into n from course c join curriculum k on k.id = c.curriculum_id
+   where c.id = '11200000-0000-4000-8000-0000000000a1' and k.is_archived;
+  if n <> 1 then raise exception 'FAIL: the course lost its curriculum provenance'; end if;
+  raise notice 'PASS: #11 archiving keeps the curriculum readable and the course untouched';
+end $$;
+
+-- ---------- tenant B's curricula, as tenant A ----------
+-- Every refusal is the same one a nonexistent id gets.
+do $$
+declare q text; target text; st text;
+begin
+  foreach q in array array[
+    $q$select add_curriculum_topic('11000000-0000-4000-8000-0000000000%s', 'x')$q$,
+    $q$select update_curriculum_topic('11100000-0000-4000-8000-0000000000%s', 'x', null, null)$q$,
+    $q$select reorder_curriculum_topics('11000000-0000-4000-8000-0000000000%s', array['11100000-0000-4000-8000-0000000000b2','11100000-0000-4000-8000-0000000000b1']::uuid[])$q$,
+    $q$select duplicate_curriculum('11000000-0000-4000-8000-0000000000%s', 'x')$q$,
+    $q$select archive_curriculum('11000000-0000-4000-8000-0000000000%s')$q$]
+  loop
+    foreach target in array array['b1', 'ff'] loop   -- B's, nobody's
+      st := null;
+      begin execute format(q, target); exception when others then st := sqlstate; end;
+      if st is distinct from 'P0002' then
+        raise exception 'FAIL: tenant A, target %: % gave %', target, q, st;
+      end if;
+    end loop;
+  end loop;
+  if get_curriculum('11000000-0000-4000-8000-0000000000b1') is not null
+     or exists (select 1 from list_curricula(true) l where l.name = 'B template') then
+    raise exception 'FAIL: tenant A read tenant B''s curriculum';
+  end if;
+
+  -- directly on the table: her own tenant_id, B's curriculum. RLS passes;
+  -- the composite key refuses, and says the same for an id nobody has.
+  foreach target in array array['b1', 'ff'] loop
+    st := null;
+    begin
+      insert into curriculum_topic (tenant_id, curriculum_id, order_index, title)
+        values (auth.uid(), ('11000000-0000-4000-8000-0000000000' || target)::uuid, 3, 'squat');
+    exception when others then st := sqlstate; end;
+    if st is distinct from '23503' then
+      raise exception 'FAIL: a topic under a foreign curriculum (%) gave %', target, st;
+    end if;
+  end loop;
+
+  -- blank names are refused before anything is written
+  foreach q in array array[
+    $q$select create_curriculum('  ')$q$,
+    $q$select add_curriculum_topic('11000000-0000-4000-8000-0000000000a1', '')$q$,
+    $q$select update_curriculum_topic('11100000-0000-4000-8000-0000000000a1', null, null, null)$q$,
+    $q$select duplicate_curriculum('11000000-0000-4000-8000-0000000000a1', ' ')$q$]
+  loop
+    st := null;
+    begin execute q; exception when others then st := sqlstate; end;
+    if st is distinct from '22023' then raise exception 'FAIL: % gave %', q, st; end if;
+  end loop;
+end $$;
+
+reset role;
+reset request.jwt.claims;
+do $$ begin
+  if test11.fingerprint('11000000-0000-4000-8000-0000000000b1') is distinct from
+     (select v from test11.before where what = 'b') then
+    raise exception 'FAIL: tenant A changed tenant B''s curriculum';
+  end if;
+  raise notice 'PASS: #11 another tenant''s curricula are unreachable and unchanged';
+end $$;
+drop schema test11 cascade;
+-- =============================================================
+-- END #11
+-- =============================================================

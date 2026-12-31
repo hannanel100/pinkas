@@ -58,6 +58,7 @@ export const ACCESS_RESOURCES = [
   "bride",
   "bride_card",
   "instructor",
+  "curriculum",
   "course",
   "payment",
   "schedule",
