@@ -60,6 +60,8 @@ import {
  * `proposeSchedule()` from `lib/domain/scheduling.ts` with `today` injected;
  * it writes nothing (§7.5 — "the algorithm proposes, it does not decide").
  * `confirmSchedule` writes what she confirmed.
+ *
+ * `completeCourse` and `reopenCourse` close and reopen a course (G2).
  */
 
 export type { CurriculumSnapshotV1, SnapshotTopic } from "./internal/snapshot";
@@ -393,6 +395,10 @@ const CONFIRM = "session.confirm";
  * New session ids are generated here, server-side, never taken from input;
  * existing ids come from her own rows as just read. Idempotent on retry: a
  * second call finds the sessions the first created and moves them instead.
+ *
+ * The status check and the write are separate requests. If `completeCourse`
+ * commits between them, these sessions land on a completed course as `planned`,
+ * unacknowledged. Accepted; migration 0009 says why it is harmless on Today.
  */
 export const confirmSchedule = defineMutation(
   { resource: "schedule", action: "update", subjects: "per-bride" },
@@ -454,5 +460,102 @@ export const confirmSchedule = defineMutation(
 
     ctx.subject(course.brideId);
     return ok({ sessionIds: rows.map((r) => r.id) });
+  },
+);
+
+/* ── completeCourse / reopenCourse ───────────────────────────────────────── */
+
+/**
+ * `{ ok: false, outstandingSessions }` is the one refusal that says why: the
+ * course is hers and active, and that many sessions are still `planned`.
+ * Nothing was changed. Show her the number and, if she agrees, call again with
+ * it as `acknowledgedOutstanding`.
+ */
+export type CompleteCourseResult =
+  | Result<{
+      readonly courseId: Uuid;
+      /**
+       * `false` while she has another draft or active course, since she is still
+       * being taught, and for a `cancelled` bride, who stays cancelled.
+       */
+      readonly brideArchived: boolean;
+      /** Planned sessions left in place, never held. */
+      readonly outstandingSessions: number;
+    }>
+  | { readonly ok: false; readonly outstandingSessions: number };
+
+const COMPLETE = "rpc.complete_course";
+
+/**
+ * Completes an active course and archives its bride (G2), in one transaction
+ * (migration 0009, where the decisions below are argued).
+ *
+ * * **Outstanding `planned` sessions: refused until acknowledged.** Finishing
+ *   early by agreement is hers to decide; doing it unknowingly is not. The
+ *   acknowledgement is the count she was shown, so it cannot cover a larger
+ *   number since. It is a count, not a list: one session held and another added
+ *   in between still matches. The sessions are left exactly as they are, which keeps "all
+ *   sessions held, before the deadline" (PRD §12) computable.
+ * * **Reversible** with `reopenCourse`.
+ * * A bride with another open course is not archived, nor is a `cancelled` one.
+ *
+ * A bare `{ ok: false }` is a course that is not hers, or is a draft or
+ * cancelled. Repeating a completed call succeeds and leaves the course as it is;
+ * it archives the bride if the other course that kept her active is now gone.
+ */
+export const completeCourse = defineMutation(
+  { resource: "course", action: "update", subjects: "per-bride" },
+  async (
+    ctx,
+    courseId: string,
+    options: { readonly acknowledgedOutstanding?: number } = {},
+  ): Promise<CompleteCourseResult> => {
+    const id = parseUuid(courseId);
+    const acknowledged = options?.acknowledgedOutstanding ?? 0;
+    if (!id || !Number.isInteger(acknowledged) || acknowledged < 0 || acknowledged > 1000) {
+      return notOk;
+    }
+    const { data, error } = await ctx.db
+      .rpc("complete_course", { p_course_id: id, p_acknowledged_outstanding: acknowledged })
+      .single();
+    if (error) {
+      if (error.code === "P0002") return notOk;
+      fail(COMPLETE, error);
+    }
+    const row = asRow(COMPLETE, data);
+    const outcome = enumField(COMPLETE, row, "outcome", ["completed", "outstanding"]);
+    const outstandingSessions = intField(COMPLETE, row, "outstanding_sessions");
+    // Logged on the refusal too: the count is a fact about this bride.
+    ctx.subject(uuidField(COMPLETE, row, "bride_id"));
+    if (outcome === "outstanding") return { ok: false, outstandingSessions };
+    return ok({
+      courseId: uuidField(COMPLETE, row, "course_id"),
+      brideArchived: stringField(COMPLETE, row, "bride_status") === "completed",
+      outstandingSessions,
+    });
+  },
+);
+
+const REOPEN = "rpc.reopen_course";
+
+/**
+ * Undoes `completeCourse`: the course is `active` again and `completed_at` is
+ * cleared. Sessions were never altered, so it ranks on Today exactly as it would
+ * have. An archived bride returns to `active`, even if she was a `lead` or
+ * `paused` before; any other status, `cancelled` included, is left alone.
+ */
+export const reopenCourse = defineMutation(
+  { resource: "course", action: "update", subjects: "per-bride" },
+  async (ctx, courseId: string): Promise<Result<{ courseId: Uuid }>> => {
+    const id = parseUuid(courseId);
+    if (!id) return notOk;
+    const { data, error } = await ctx.db.rpc("reopen_course", { p_course_id: id }).single();
+    if (error) {
+      if (error.code === "P0002") return notOk;
+      fail(REOPEN, error);
+    }
+    const row = asRow(REOPEN, data);
+    ctx.subject(uuidField(REOPEN, row, "bride_id"));
+    return ok({ courseId: uuidField(REOPEN, row, "course_id") });
   },
 );

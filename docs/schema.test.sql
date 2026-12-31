@@ -2588,3 +2588,472 @@ drop schema test11 cascade;
 -- =============================================================
 -- END #11
 -- =============================================================
+
+-- =============================================================
+-- BEGIN #14 — complete_course / reopen_course; Today without finished courses
+-- Requires migration 0009_complete_course.sql.
+-- =============================================================
+-- Tenants (literal: psql does not interpolate :vars inside DO blocks):
+--   J = 14000000-0000-4000-8000-0000000000a0  the caller
+--   K = 14000000-0000-4000-8000-0000000000b0  another tenant
+-- J1 has two courses; J2 one course with leftover sessions; J3 a draft and a
+-- cancelled course. "Today" is 2031-03-10.
+reset role;
+reset request.jwt.claims;
+set timezone = 'UTC';
+
+insert into instructor (id, full_name, phone) values
+  ('14000000-0000-4000-8000-0000000000a0', 'Tenant J (#14)', '050-0000141'),
+  ('14000000-0000-4000-8000-0000000000b0', 'Tenant K (#14)', '050-0000142');
+insert into bride (id, tenant_id, first_name, wedding_date, status) values
+  ('14100000-0000-4000-8000-0000000000a1', '14000000-0000-4000-8000-0000000000a0', 'J1', date '2031-04-01', 'active'),
+  ('14100000-0000-4000-8000-0000000000a2', '14000000-0000-4000-8000-0000000000a0', 'J2', date '2031-04-01', 'active'),
+  ('14100000-0000-4000-8000-0000000000a3', '14000000-0000-4000-8000-0000000000a0', 'J3', date '2031-04-01', 'active'),
+  ('14100000-0000-4000-8000-0000000000b1', '14000000-0000-4000-8000-0000000000b0', 'K1', date '2031-04-01', 'active');
+insert into course (id, tenant_id, bride_id, curriculum_snapshot, target_end_date, status) values
+  ('14200000-0000-4000-8000-0000000000a1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a1', '{}', date '2031-03-18', 'active'),
+  ('14200000-0000-4000-8000-0000000000a9', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a1', '{}', date '2031-03-18', 'draft'),
+  ('14200000-0000-4000-8000-0000000000a2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a2', '{}', date '2031-03-18', 'active'),
+  ('14200000-0000-4000-8000-0000000000a3', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a3', '{}', date '2031-03-18', 'draft'),
+  ('14200000-0000-4000-8000-0000000000a4', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a3', '{}', date '2031-03-18', 'cancelled'),
+  ('14200000-0000-4000-8000-0000000000b1', '14000000-0000-4000-8000-0000000000b0', '14100000-0000-4000-8000-0000000000b1', '{}', date '2031-03-18', 'active');
+insert into session (id, tenant_id, course_id, order_index, scheduled_at, status, deleted_at) values
+  ('14300000-0000-4000-8000-0000000000a1', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a1', 1, '2031-03-03 15:00+00', 'done',      null),
+  -- J2: one done today, one planned today, one planned later, one unscheduled;
+  -- plus a cancelled and a soft-deleted planned one, neither outstanding
+  ('14300000-0000-4000-8000-0000000000b1', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 1, '2031-03-10 09:00+00', 'done',      null),
+  ('14300000-0000-4000-8000-0000000000b2', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 2, '2031-03-10 15:00+00', 'planned',   null),
+  ('14300000-0000-4000-8000-0000000000b3', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 3, '2031-03-17 15:00+00', 'planned',   null),
+  ('14300000-0000-4000-8000-0000000000b4', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 4, null,                  'planned',   null),
+  ('14300000-0000-4000-8000-0000000000b5', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 5, '2031-03-09 15:00+00', 'cancelled', null),
+  ('14300000-0000-4000-8000-0000000000b6', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 6, '2031-03-20 15:00+00', 'planned',   now());
+
+-- ---------- shape and grants ----------
+do $$
+declare
+  sig text;
+  f   pg_proc%rowtype;
+begin
+  foreach sig in array array['public.complete_course(uuid,integer)', 'public.reopen_course(uuid)'] loop
+    select * into f from pg_proc where oid = to_regprocedure(sig);
+    if f.oid is null then raise exception 'FAIL: % is missing', sig; end if;
+    if f.prosecdef then raise exception 'FAIL: % is SECURITY DEFINER (invariant 1)', sig; end if;
+    if f.prokind <> 'f' then raise exception 'FAIL: % is not a function; a procedure can COMMIT midway', sig; end if;
+    if f.proconfig is distinct from array['search_path=pg_catalog, pg_temp'] then
+      raise exception 'FAIL: % search_path is %', sig, f.proconfig;
+    end if;
+    if not has_function_privilege('authenticated', f.oid, 'execute') then
+      raise exception 'FAIL: authenticated cannot execute %', sig;
+    end if;
+    if has_function_privilege('anon', f.oid, 'execute')
+       or has_function_privilege('service_role', f.oid, 'execute')
+       or exists (select 1 from aclexplode(f.proacl) a where a.grantee = 0) then
+      raise exception 'FAIL: % is executable beyond authenticated', sig;
+    end if;
+  end loop;
+  raise notice 'PASS: complete_course/reopen_course are invoker-rights, pinned, granted only to authenticated';
+end $$;
+
+-- ---------- refusals: other tenant, wrong state, no caller ----------
+set role authenticated;
+set request.jwt.claims = '{"sub":"14000000-0000-4000-8000-0000000000b0"}';
+do $$
+declare c uuid;
+begin
+  -- K addresses J's courses by primary key, acknowledging everything
+  foreach c in array array['14200000-0000-4000-8000-0000000000a1', '14200000-0000-4000-8000-0000000000a2']::uuid[] loop
+    begin
+      perform complete_course(c, 1000);
+      raise exception 'FAIL: tenant K completed tenant J''s course';
+    exception when no_data_found then null;
+    end;
+    begin
+      perform reopen_course(c);
+      raise exception 'FAIL: tenant K reopened tenant J''s course';
+    exception when no_data_found then null;
+    end;
+  end loop;
+end $$;
+
+set request.jwt.claims = '{"sub":"14000000-0000-4000-8000-0000000000a0"}';
+do $$
+declare c uuid;
+begin
+  -- draft, cancelled, nonexistent: indistinguishable from "not yours"
+  foreach c in array array['14200000-0000-4000-8000-0000000000a3', '14200000-0000-4000-8000-0000000000a4',
+                           '14200000-0000-4000-8000-0000000000ff', null]::uuid[] loop
+    begin
+      perform complete_course(c, 1000);
+      raise exception 'FAIL: completed course % from a state that does not allow it', c;
+    exception when no_data_found then null;
+    end;
+    begin
+      perform reopen_course(c);
+      raise exception 'FAIL: reopened course % from a state that does not allow it', c;
+    exception when no_data_found then null;
+    end;
+  end loop;
+end $$;
+
+set request.jwt.claims = '{}';
+do $$
+begin
+  begin
+    perform complete_course('14200000-0000-4000-8000-0000000000a1');
+    raise exception 'FAIL: complete_course ran without a caller';
+  exception when invalid_authorization_specification then null;
+  end;
+  begin
+    perform reopen_course('14200000-0000-4000-8000-0000000000a1');
+    raise exception 'FAIL: reopen_course ran without a caller';
+  exception when invalid_authorization_specification then null;
+  end;
+end $$;
+
+reset role;
+do $$
+begin
+  if exists (select 1 from course where tenant_id in ('14000000-0000-4000-8000-0000000000a0', '14000000-0000-4000-8000-0000000000b0')
+             and (status = 'completed' or completed_at is not null))
+     or exists (select 1 from bride where tenant_id in ('14000000-0000-4000-8000-0000000000a0', '14000000-0000-4000-8000-0000000000b0')
+                and status <> 'active') then
+    raise exception 'FAIL: a refused call changed a row';
+  end if;
+  raise notice 'PASS: other tenant, wrong state and no caller are all refused, changing nothing';
+end $$;
+
+-- ---------- outstanding sessions, Today, the metric, and back again ----------
+set role authenticated;
+set request.jwt.claims = '{"sub":"14000000-0000-4000-8000-0000000000a0"}';
+do $$
+declare
+  r        record;
+  before_s text;
+  doc      jsonb;
+  n        int;
+  J2 constant uuid := '14200000-0000-4000-8000-0000000000a2';
+begin
+  select string_agg(s::text, '|' order by s.id) into before_s from session s where s.course_id = J2;
+
+  -- Baseline: J2 ranks critical and both of her sessions are on today's list.
+  select risk_level::text as lvl into r from course_risk(date '2031-03-10') where course_id = J2;
+  if r.lvl is distinct from 'critical' then raise exception 'FAIL: fixture J2 ranks %, expected critical', r.lvl; end if;
+  if not exists (select 1 from v_course_risk where course_id = J2) then
+    raise exception 'FAIL: fixture J2 is not in v_course_risk before completion';
+  end if;
+  doc := today_screen(date '2031-03-10', '14500000-0000-4000-8000-000000000001');
+  if jsonb_array_length(doc -> 'sessions_today') <> 2 then
+    raise exception 'FAIL: fixture: % sessions today, expected 2', jsonb_array_length(doc -> 'sessions_today');
+  end if;
+
+  -- Unacknowledged, null, and one fewer than there are: refused, with the count.
+  for n in select * from unnest(array[0, null, 2]) loop
+    select * into r from complete_course(J2, n);
+    if r.outcome is distinct from 'outstanding' or r.outstanding_sessions <> 3 then
+      raise exception 'FAIL: acknowledging % of 3 gave %', n, r;
+    end if;
+  end loop;
+  if exists (select 1 from course where id = J2 and (status <> 'active' or completed_at is not null))
+     or (select status from bride where id = '14100000-0000-4000-8000-0000000000a2') <> 'active' then
+    raise exception 'FAIL: an outstanding refusal changed the course or the bride';
+  end if;
+
+  -- Acknowledged: both statuses, sessions untouched.
+  select * into r from complete_course(J2, 3);
+  if r.outcome <> 'completed' or r.outstanding_sessions <> 3 or r.bride_status <> 'completed' then
+    raise exception 'FAIL: acknowledged completion returned %', r;
+  end if;
+  if not exists (select 1 from course c join bride b on b.id = c.bride_id
+                 where c.id = J2 and c.status = 'completed' and c.completed_at is not null and b.status = 'completed') then
+    raise exception 'FAIL: completion did not set both statuses';
+  end if;
+  if (select string_agg(s::text, '|' order by s.id) from session s where s.course_id = J2) is distinct from before_s then
+    raise exception 'FAIL: completion altered a session';
+  end if;
+
+  -- Gone from the risk list, on the live view and at any date; still a done
+  -- session today, no longer a planned one.
+  if exists (select 1 from v_course_risk where course_id = J2)
+     or exists (select 1 from course_risk(date '2031-03-10') where course_id = J2)
+     or exists (select 1 from course_risk(date '2035-01-01') where course_id = J2) then
+    raise exception 'FAIL: a completed course still ranks';
+  end if;
+  doc := today_screen(date '2031-03-10', '14500000-0000-4000-8000-000000000002');
+  if jsonb_path_exists(doc, '$.courses[*] ? (@.course_id == "14200000-0000-4000-8000-0000000000a2")') then
+    raise exception 'FAIL: a completed course is in today_screen.courses';
+  end if;
+  if (select jsonb_agg(t ->> 'session_id') from jsonb_array_elements(doc -> 'sessions_today') t)
+     is distinct from '["14300000-0000-4000-8000-0000000000b1"]'::jsonb then
+    raise exception 'FAIL: today''s sessions after completion: %', doc -> 'sessions_today';
+  end if;
+
+  -- The metric: this course did not hold every session, and that is countable.
+  if not exists (select 1 from course c where c.id = J2 and c.status = 'completed'
+                 and exists (select 1 from session s where s.course_id = c.id and s.status = 'planned' and s.deleted_at is null)) then
+    raise exception 'FAIL: "completed with sessions never held" is not computable';
+  end if;
+
+  raise notice 'PASS: outstanding sessions are refused with their count, acknowledged explicitly, never altered; Today is clear';
+end $$;
+
+-- A retry, in a later transaction, must not move completed_at.
+do $$
+declare
+  r      record;
+  before timestamptz := (select completed_at from course where id = '14200000-0000-4000-8000-0000000000a2');
+begin
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000a2');
+  if r.outcome <> 'completed' or r.bride_status <> 'completed' then raise exception 'FAIL: retry returned %', r; end if;
+  if (select completed_at from course where id = '14200000-0000-4000-8000-0000000000a2') is distinct from before then
+    raise exception 'FAIL: a retry moved completed_at';
+  end if;
+
+  select * into r from reopen_course('14200000-0000-4000-8000-0000000000a2');
+  if r.bride_status <> 'active' or not exists (
+       select 1 from course where id = '14200000-0000-4000-8000-0000000000a2' and status = 'active' and completed_at is null) then
+    raise exception 'FAIL: reopen did not restore the course and bride (%)', r;
+  end if;
+  if not exists (select 1 from course_risk(date '2031-03-10')
+                 where course_id = '14200000-0000-4000-8000-0000000000a2' and risk_level = 'critical') then
+    raise exception 'FAIL: a reopened course does not rank as it did';
+  end if;
+  raise notice 'PASS: a retry changes nothing; reopen restores the course, the bride and the risk';
+end $$;
+
+-- ---------- a bride with two courses ----------
+do $$
+declare r record;
+begin
+  -- J1's other course is a draft: she is still being taught
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000a1');
+  if r.outcome <> 'completed' or r.bride_status <> 'active' then
+    raise exception 'FAIL: bride with another open course: %', r;
+  end if;
+  update course set status = 'active' where id = '14200000-0000-4000-8000-0000000000a9';
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000a9');
+  if r.bride_status <> 'completed' then
+    raise exception 'FAIL: completing her last open course did not archive her: %', r;
+  end if;
+  -- a status she set after archiving is not overwritten by reopening
+  update bride set status = 'paused' where id = '14100000-0000-4000-8000-0000000000a1';
+  select * into r from reopen_course('14200000-0000-4000-8000-0000000000a9');
+  if r.bride_status <> 'paused' then raise exception 'FAIL: reopen overwrote a later bride status: %', r; end if;
+  raise notice 'PASS: a bride is archived only with her last open course';
+end $$;
+
+-- ---------- a stray draft, a cancelled bride, soft-deleted rows ----------
+reset role;
+insert into bride (id, tenant_id, first_name, status, deleted_at) values
+  ('14100000-0000-4000-8000-0000000000c1', '14000000-0000-4000-8000-0000000000a0', 'stray draft',     'active',    null),
+  ('14100000-0000-4000-8000-0000000000c2', '14000000-0000-4000-8000-0000000000a0', 'cancelled',       'cancelled', null),
+  ('14100000-0000-4000-8000-0000000000c3', '14000000-0000-4000-8000-0000000000a0', 'lead',            'lead',      null),
+  ('14100000-0000-4000-8000-0000000000c4', '14000000-0000-4000-8000-0000000000a0', 'paused',          'paused',    null),
+  ('14100000-0000-4000-8000-0000000000c5', '14000000-0000-4000-8000-0000000000a0', 'deleted course',  'active',    null),
+  ('14100000-0000-4000-8000-0000000000c6', '14000000-0000-4000-8000-0000000000a0', 'deleted bride',   'active',    now()),
+  ('14100000-0000-4000-8000-0000000000c7', '14000000-0000-4000-8000-0000000000a0', 'deleted sibling', 'active',    null);
+insert into course (id, tenant_id, bride_id, curriculum_snapshot, status, deleted_at) values
+  ('14200000-0000-4000-8000-0000000000c1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c1', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000d1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c1', '{}', 'draft',  null),
+  ('14200000-0000-4000-8000-0000000000c2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c2', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c3', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c3', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c4', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c4', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c5', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c5', '{}', 'active', now()),
+  ('14200000-0000-4000-8000-0000000000c6', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c6', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c7', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c7', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000d7', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c7', '{}', 'active', now());
+set role authenticated;
+
+do $$
+declare r record;
+begin
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000c1');
+  if r.outcome <> 'completed' or r.bride_status <> 'active' then
+    raise exception 'FAIL: fixture: a draft should hold the bride out of the archive: %', r;
+  end if;
+end $$;
+-- a separate transaction, so that a moved completed_at would show
+do $$
+declare
+  r      record;
+  before timestamptz := (select completed_at from course where id = '14200000-0000-4000-8000-0000000000c1');
+begin
+  update course set deleted_at = now() where id = '14200000-0000-4000-8000-0000000000d1';
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000c1');
+  if r.bride_status is distinct from 'completed'
+     or (select status from bride where id = '14100000-0000-4000-8000-0000000000c1') <> 'completed' then
+    raise exception 'FAIL: with the stray draft gone, a repeated completion did not archive her: %', r;
+  end if;
+  if before is null
+     or (select completed_at from course where id = '14200000-0000-4000-8000-0000000000c1') is distinct from before then
+    raise exception 'FAIL: archiving on a repeated call moved completed_at';
+  end if;
+  raise notice 'PASS: a stray draft does not leave the bride unarchivable';
+end $$;
+
+do $$
+declare
+  r record;
+  c uuid;
+begin
+  -- cancelled: her course completes and reopens; she stays cancelled throughout,
+  -- including on a repeated completion
+  for i in 1..2 loop
+    select * into r from complete_course('14200000-0000-4000-8000-0000000000c2');
+    if r.outcome <> 'completed' or r.bride_status is distinct from 'cancelled' then
+      raise exception 'FAIL: completing a cancelled bride''s course: %', r;
+    end if;
+  end loop;
+  select * into r from reopen_course('14200000-0000-4000-8000-0000000000c2');
+  if r.bride_status is distinct from 'cancelled'
+     or (select status from bride where id = '14100000-0000-4000-8000-0000000000c2') <> 'cancelled' then
+    raise exception 'FAIL: reopening changed a cancelled bride: %', r;
+  end if;
+
+  -- lead and paused are archived; both come back as active, by decision
+  foreach c in array array['14200000-0000-4000-8000-0000000000c3', '14200000-0000-4000-8000-0000000000c4']::uuid[] loop
+    select * into r from complete_course(c);
+    if r.bride_status is distinct from 'completed' then raise exception 'FAIL: not archived from lead/paused: %', r; end if;
+    select * into r from reopen_course(c);
+    if r.bride_status is distinct from 'active' then raise exception 'FAIL: reopen from lead/paused: %', r; end if;
+  end loop;
+  raise notice 'PASS: archived from lead, active or paused; a cancelled bride stays cancelled';
+end $$;
+
+do $$
+declare
+  r record;
+  c uuid;
+begin
+  -- a soft-deleted course, and a live course of a soft-deleted bride
+  foreach c in array array['14200000-0000-4000-8000-0000000000c5', '14200000-0000-4000-8000-0000000000c6']::uuid[] loop
+    begin
+      perform complete_course(c);
+      raise exception 'FAIL: completed %, whose course or bride is soft-deleted', c;
+    exception when no_data_found then null;
+    end;
+    begin
+      perform reopen_course(c);
+      raise exception 'FAIL: reopened %, whose course or bride is soft-deleted', c;
+    exception when no_data_found then null;
+    end;
+  end loop;
+
+  -- a soft-deleted sibling course is not an open one
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000c7');
+  if r.bride_status is distinct from 'completed' then
+    raise exception 'FAIL: a soft-deleted course kept its bride out of the archive: %', r;
+  end if;
+  raise notice 'PASS: soft-deleted courses and brides are refused, and do not count as open';
+end $$;
+
+-- ---------- concurrency: the row locks ----------
+-- Two real backends, as in #37. In each case connection 1 holds an uncommitted
+-- change, connection 2 must WAIT for it, and must then act on what it
+-- committed. pg_blocking_pids() says whether it waited, so nothing here depends
+-- on timing. Each case needs a distinct lock:
+--   1. complete / complete        : the bride lock in complete_course
+--   2. reopen / complete          : the bride lock in reopen_course
+--   3. session insert / complete  : the course lock in complete_course
+reset role;
+insert into bride (id, tenant_id, first_name, status)
+select ('14100000-0000-4000-8000-0000000000e' || g)::uuid, '14000000-0000-4000-8000-0000000000a0', 'concurrent', 'active'
+from generate_series(1, 3) g;
+insert into course (id, tenant_id, bride_id, curriculum_snapshot, status, completed_at) values
+  ('14200000-0000-4000-8000-0000000000e1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e1', '{}', 'active',    null),
+  ('14200000-0000-4000-8000-0000000000f1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e1', '{}', 'active',    null),
+  ('14200000-0000-4000-8000-0000000000e2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e2', '{}', 'completed', now()),
+  ('14200000-0000-4000-8000-0000000000f2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e2', '{}', 'active',    null),
+  ('14200000-0000-4000-8000-0000000000f3', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e3', '{}', 'active',    null);
+
+create schema test14;
+create extension dblink schema test14;
+do $$
+declare
+  conninfo text := format('dbname=%s user=%s port=%s host=%s',
+                          current_database(), current_user, current_setting('port'),
+                          split_part(current_setting('unix_socket_directories'), ',', 1));
+  first_sql text[] := array[
+    'select 1 from public.complete_course(''14200000-0000-4000-8000-0000000000e1'')',
+    'select 1 from public.reopen_course(''14200000-0000-4000-8000-0000000000e2'')',
+    'insert into public.session (tenant_id, course_id, order_index) values '
+      || '(''14000000-0000-4000-8000-0000000000a0'', ''14200000-0000-4000-8000-0000000000f3'', 1) returning 1'];
+  expected text[] := array['completed/completed', 'completed/active', 'outstanding/active'];
+  c text; pid2 int; got text; waited boolean;
+begin
+  foreach c in array array['c14_1', 'c14_2'] loop
+    perform test14.dblink_connect(c, conninfo);
+    perform test14.dblink_exec(c, 'set role authenticated');
+    perform test14.dblink_exec(c, 'set request.jwt.claims = ''{"sub":"14000000-0000-4000-8000-0000000000a0"}''');
+  end loop;
+  select p into pid2 from test14.dblink('c14_2', 'select pg_backend_pid()') as t(p int);
+
+  for i in 1..3 loop
+    perform test14.dblink_exec('c14_1', 'begin');
+    perform * from test14.dblink('c14_1', first_sql[i]) as t(x int);
+    perform test14.dblink_send_query('c14_2', format(
+      'select outcome || ''/'' || bride_status from public.complete_course(''14200000-0000-4000-8000-0000000000f%s'')', i));
+    loop
+      waited := cardinality(pg_blocking_pids(pid2)) > 0;
+      exit when waited or test14.dblink_is_busy('c14_2') = 0;
+      perform pg_sleep(0.01);
+    end loop;
+    perform test14.dblink_exec('c14_1', 'commit');
+    select r into got from test14.dblink_get_result('c14_2') as t(r text);
+    perform * from test14.dblink_get_result('c14_2') as t(r text);  -- terminating empty set
+    if got is distinct from expected[i] or not waited then
+      raise exception 'FAIL: concurrency case %: got % (waited: %), expected % after waiting', i, got, waited, expected[i];
+    end if;
+  end loop;
+
+  perform test14.dblink_disconnect('c14_1');
+  perform test14.dblink_disconnect('c14_2');
+  raise notice 'PASS: complete_course waits for a concurrent complete, reopen or session insert, and sees its result';
+end $$;
+drop schema test14 cascade;
+
+-- ---------- atomicity: if the bride update fails, the course is not completed ----------
+reset role;
+create function pg_temp.reject_archive() returns trigger language plpgsql as
+  $t$ begin raise exception 'forced failure (#14)' using errcode = 'P0014'; end $t$;
+create trigger reject_archive before update on bride
+  for each row when (new.status = 'completed') execute function pg_temp.reject_archive();
+set role authenticated;
+do $$
+begin
+  begin
+    perform complete_course('14200000-0000-4000-8000-0000000000a2', 3);
+    raise exception 'FAIL: the forced bride failure did not reach the caller';
+  exception when sqlstate 'P0014' then null;
+  end;
+  if (select status from course where id = '14200000-0000-4000-8000-0000000000a2') <> 'active' then
+    raise exception 'FAIL: the course was completed without its bride';
+  end if;
+  raise notice 'PASS: course and bride complete together or not at all';
+end $$;
+reset role;
+drop trigger reject_archive on bride;
+
+-- ---------- grants, behaviourally ----------
+do $$
+declare rl text;
+begin
+  foreach rl in array array['anon', 'service_role'] loop
+    execute format('set local role %I', rl);
+    begin
+      perform public.complete_course('14200000-0000-4000-8000-0000000000a2', 3);
+      raise exception 'FAIL: % executed complete_course', rl;
+    exception when insufficient_privilege then null;
+    end;
+    begin
+      perform public.reopen_course('14200000-0000-4000-8000-0000000000a2');
+      raise exception 'FAIL: % executed reopen_course', rl;
+    exception when insufficient_privilege then null;
+    end;
+    reset role;
+  end loop;
+  raise notice 'PASS: anon and service_role are refused both functions';
+end $$;
+reset request.jwt.claims;
+-- =============================================================
+-- END #14
+-- =============================================================
