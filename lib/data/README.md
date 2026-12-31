@@ -83,7 +83,7 @@ These mutations take more than one PostgREST call, so they are not one transacti
 | `courses.confirmSchedule` | session upsert, then course activation, then the log row | sessions written, course still `draft`; or both written and no `access_log` row |
 | `sessions.reschedule` | find replacement, insert/update it, retire the original, then the log row | a replacement beside a still-`planned` original (inflates `sessions_remaining` — the safe direction for risk); or written and unlogged |
 | `records.upsertSessionRecord` | ownership lookup, the RPC, then the log row | the note written and its `update` row missing |
-| `courses.completeCourse`, `courses.reopenCourse` | the RPC (course and bride together, atomic), then the log row | the state changed and its `update` row missing; a retry changes nothing and writes the row |
+| `courses.completeCourse`, `courses.reopenCourse` | the RPC (course and bride together, atomic), then the log row | the state changed and its `update` row missing; a retry leaves the course as it is and writes the row |
 
 Each converges on retry (the first two find what the earlier attempt wrote), and in every case the
 *data* is the caller's own, under RLS. What can be lost is the application-written log row for a

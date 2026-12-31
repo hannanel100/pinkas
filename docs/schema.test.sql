@@ -2455,6 +2455,176 @@ begin
   raise notice 'PASS: a bride is archived only with her last open course';
 end $$;
 
+-- ---------- a stray draft, a cancelled bride, soft-deleted rows ----------
+reset role;
+insert into bride (id, tenant_id, first_name, status, deleted_at) values
+  ('14100000-0000-4000-8000-0000000000c1', '14000000-0000-4000-8000-0000000000a0', 'stray draft',     'active',    null),
+  ('14100000-0000-4000-8000-0000000000c2', '14000000-0000-4000-8000-0000000000a0', 'cancelled',       'cancelled', null),
+  ('14100000-0000-4000-8000-0000000000c3', '14000000-0000-4000-8000-0000000000a0', 'lead',            'lead',      null),
+  ('14100000-0000-4000-8000-0000000000c4', '14000000-0000-4000-8000-0000000000a0', 'paused',          'paused',    null),
+  ('14100000-0000-4000-8000-0000000000c5', '14000000-0000-4000-8000-0000000000a0', 'deleted course',  'active',    null),
+  ('14100000-0000-4000-8000-0000000000c6', '14000000-0000-4000-8000-0000000000a0', 'deleted bride',   'active',    now()),
+  ('14100000-0000-4000-8000-0000000000c7', '14000000-0000-4000-8000-0000000000a0', 'deleted sibling', 'active',    null);
+insert into course (id, tenant_id, bride_id, curriculum_snapshot, status, deleted_at) values
+  ('14200000-0000-4000-8000-0000000000c1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c1', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000d1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c1', '{}', 'draft',  null),
+  ('14200000-0000-4000-8000-0000000000c2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c2', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c3', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c3', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c4', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c4', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c5', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c5', '{}', 'active', now()),
+  ('14200000-0000-4000-8000-0000000000c6', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c6', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c7', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c7', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000d7', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c7', '{}', 'active', now());
+set role authenticated;
+
+do $$
+declare r record;
+begin
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000c1');
+  if r.outcome <> 'completed' or r.bride_status <> 'active' then
+    raise exception 'FAIL: fixture: a draft should hold the bride out of the archive: %', r;
+  end if;
+end $$;
+-- a separate transaction, so that a moved completed_at would show
+do $$
+declare
+  r      record;
+  before timestamptz := (select completed_at from course where id = '14200000-0000-4000-8000-0000000000c1');
+begin
+  update course set deleted_at = now() where id = '14200000-0000-4000-8000-0000000000d1';
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000c1');
+  if r.bride_status is distinct from 'completed'
+     or (select status from bride where id = '14100000-0000-4000-8000-0000000000c1') <> 'completed' then
+    raise exception 'FAIL: with the stray draft gone, a repeated completion did not archive her: %', r;
+  end if;
+  if before is null
+     or (select completed_at from course where id = '14200000-0000-4000-8000-0000000000c1') is distinct from before then
+    raise exception 'FAIL: archiving on a repeated call moved completed_at';
+  end if;
+  raise notice 'PASS: a stray draft does not leave the bride unarchivable';
+end $$;
+
+do $$
+declare
+  r record;
+  c uuid;
+begin
+  -- cancelled: her course completes and reopens; she stays cancelled throughout,
+  -- including on a repeated completion
+  for i in 1..2 loop
+    select * into r from complete_course('14200000-0000-4000-8000-0000000000c2');
+    if r.outcome <> 'completed' or r.bride_status is distinct from 'cancelled' then
+      raise exception 'FAIL: completing a cancelled bride''s course: %', r;
+    end if;
+  end loop;
+  select * into r from reopen_course('14200000-0000-4000-8000-0000000000c2');
+  if r.bride_status is distinct from 'cancelled'
+     or (select status from bride where id = '14100000-0000-4000-8000-0000000000c2') <> 'cancelled' then
+    raise exception 'FAIL: reopening changed a cancelled bride: %', r;
+  end if;
+
+  -- lead and paused are archived; both come back as active, by decision
+  foreach c in array array['14200000-0000-4000-8000-0000000000c3', '14200000-0000-4000-8000-0000000000c4']::uuid[] loop
+    select * into r from complete_course(c);
+    if r.bride_status is distinct from 'completed' then raise exception 'FAIL: not archived from lead/paused: %', r; end if;
+    select * into r from reopen_course(c);
+    if r.bride_status is distinct from 'active' then raise exception 'FAIL: reopen from lead/paused: %', r; end if;
+  end loop;
+  raise notice 'PASS: archived from lead, active or paused; a cancelled bride stays cancelled';
+end $$;
+
+do $$
+declare
+  r record;
+  c uuid;
+begin
+  -- a soft-deleted course, and a live course of a soft-deleted bride
+  foreach c in array array['14200000-0000-4000-8000-0000000000c5', '14200000-0000-4000-8000-0000000000c6']::uuid[] loop
+    begin
+      perform complete_course(c);
+      raise exception 'FAIL: completed %, whose course or bride is soft-deleted', c;
+    exception when no_data_found then null;
+    end;
+    begin
+      perform reopen_course(c);
+      raise exception 'FAIL: reopened %, whose course or bride is soft-deleted', c;
+    exception when no_data_found then null;
+    end;
+  end loop;
+
+  -- a soft-deleted sibling course is not an open one
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000c7');
+  if r.bride_status is distinct from 'completed' then
+    raise exception 'FAIL: a soft-deleted course kept its bride out of the archive: %', r;
+  end if;
+  raise notice 'PASS: soft-deleted courses and brides are refused, and do not count as open';
+end $$;
+
+-- ---------- concurrency: the row locks ----------
+-- Two real backends, as in #37. In each case connection 1 holds an uncommitted
+-- change, connection 2 must WAIT for it, and must then act on what it
+-- committed. pg_blocking_pids() says whether it waited, so nothing here depends
+-- on timing. Each case needs a distinct lock:
+--   1. complete / complete        : the bride lock in complete_course
+--   2. reopen / complete          : the bride lock in reopen_course
+--   3. session insert / complete  : the course lock in complete_course
+reset role;
+insert into bride (id, tenant_id, first_name, status)
+select ('14100000-0000-4000-8000-0000000000e' || g)::uuid, '14000000-0000-4000-8000-0000000000a0', 'concurrent', 'active'
+from generate_series(1, 3) g;
+insert into course (id, tenant_id, bride_id, curriculum_snapshot, status, completed_at) values
+  ('14200000-0000-4000-8000-0000000000e1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e1', '{}', 'active',    null),
+  ('14200000-0000-4000-8000-0000000000f1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e1', '{}', 'active',    null),
+  ('14200000-0000-4000-8000-0000000000e2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e2', '{}', 'completed', now()),
+  ('14200000-0000-4000-8000-0000000000f2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e2', '{}', 'active',    null),
+  ('14200000-0000-4000-8000-0000000000f3', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e3', '{}', 'active',    null);
+
+create schema test14;
+create extension dblink schema test14;
+do $$
+declare
+  conninfo text := format('dbname=%s user=%s port=%s host=%s',
+                          current_database(), current_user, current_setting('port'),
+                          split_part(current_setting('unix_socket_directories'), ',', 1));
+  first_sql text[] := array[
+    'select 1 from public.complete_course(''14200000-0000-4000-8000-0000000000e1'')',
+    'select 1 from public.reopen_course(''14200000-0000-4000-8000-0000000000e2'')',
+    'insert into public.session (tenant_id, course_id, order_index) values '
+      || '(''14000000-0000-4000-8000-0000000000a0'', ''14200000-0000-4000-8000-0000000000f3'', 1) returning 1'];
+  expected text[] := array['completed/completed', 'completed/active', 'outstanding/active'];
+  c text; pid2 int; got text; waited boolean;
+begin
+  foreach c in array array['c14_1', 'c14_2'] loop
+    perform test14.dblink_connect(c, conninfo);
+    perform test14.dblink_exec(c, 'set role authenticated');
+    perform test14.dblink_exec(c, 'set request.jwt.claims = ''{"sub":"14000000-0000-4000-8000-0000000000a0"}''');
+  end loop;
+  select p into pid2 from test14.dblink('c14_2', 'select pg_backend_pid()') as t(p int);
+
+  for i in 1..3 loop
+    perform test14.dblink_exec('c14_1', 'begin');
+    perform * from test14.dblink('c14_1', first_sql[i]) as t(x int);
+    perform test14.dblink_send_query('c14_2', format(
+      'select outcome || ''/'' || bride_status from public.complete_course(''14200000-0000-4000-8000-0000000000f%s'')', i));
+    loop
+      waited := cardinality(pg_blocking_pids(pid2)) > 0;
+      exit when waited or test14.dblink_is_busy('c14_2') = 0;
+      perform pg_sleep(0.01);
+    end loop;
+    perform test14.dblink_exec('c14_1', 'commit');
+    select r into got from test14.dblink_get_result('c14_2') as t(r text);
+    perform * from test14.dblink_get_result('c14_2') as t(r text);  -- terminating empty set
+    if got is distinct from expected[i] or not waited then
+      raise exception 'FAIL: concurrency case %: got % (waited: %), expected % after waiting', i, got, waited, expected[i];
+    end if;
+  end loop;
+
+  perform test14.dblink_disconnect('c14_1');
+  perform test14.dblink_disconnect('c14_2');
+  raise notice 'PASS: complete_course waits for a concurrent complete, reopen or session insert, and sees its result';
+end $$;
+drop schema test14 cascade;
+
 -- ---------- atomicity: if the bride update fails, the course is not completed ----------
 reset role;
 create function pg_temp.reject_archive() returns trigger language plpgsql as

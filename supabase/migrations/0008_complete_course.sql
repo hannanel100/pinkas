@@ -27,7 +27,9 @@
 -- also never silent: with N planned sessions the call changes nothing and
 -- answers ('outstanding', N), unless p_acknowledged_outstanding >= N. The
 -- acknowledgement is the NUMBER she was shown, not a boolean, so agreeing to
--- one leftover session cannot cover three that appeared since.
+-- one leftover session cannot cover three that appeared since. It is a count
+-- and not a list of ids: if one session was held and another added in between,
+-- the number still matches and the call goes through.
 --
 -- The leftover sessions are not touched: not cancelled, not marked done. They
 -- stay `planned` on a completed course, which is the record that they were
@@ -40,13 +42,17 @@
 -- completed_at is when she pressed the button, possibly weeks after the last
 -- session. It is not the date teaching finished; do not use it as one.
 --
--- DECISION 2 — REVERSIBLE: reopen_course is the exact inverse
+-- DECISION 2 — REVERSIBLE: reopen_course undoes the course, not every status
 --
 -- A wrong tap must not strand a bride in the archive. Since completion alters
--- no session, reopening restores the course as it was: `active`, completed_at
--- null, and it ranks on Today again. The bride returns to `active`. If she was
--- a `lead` or `paused` before, that is not remembered: an open course makes
--- her active.
+-- no session, reopening restores the COURSE as it was: `active`, completed_at
+-- null, and it ranks on Today again. For the BRIDE it is not an exact inverse:
+-- an archived bride returns to `active` even if she was a `lead` or `paused`
+-- before. That is not remembered; an open course makes her active.
+--
+-- A `cancelled` bride is outside both. Completing her course does not archive
+-- her, which would count her as someone who finished, and so reopening it never
+-- finds her archived and never makes her active.
 --
 -- MORE THAN ONE COURSE
 --
@@ -56,10 +62,22 @@
 -- other course went on producing risk. Both functions lock the bride row first,
 -- so two courses completed at the same moment cannot each see the other as open.
 --
+-- Because of that rule a stray draft (a double-tapped "create course") holds
+-- her out of the archive. The archive check therefore also runs when the course
+-- is already completed: once the draft is gone, completing again archives her.
+--
+-- WHAT THE LOCKS DO NOT COVER
+--
+-- confirmSchedule (lib/data/courses.ts) reads the course status, then writes
+-- sessions in a separate request. If completion commits between the two, those
+-- `planned` sessions land on a completed course, unacknowledged. Accepted: the
+-- course ranks nowhere, today_screen (below) ignores them, a repeated call
+-- reports them in outstanding_sessions, and reopening brings them back.
+--
 -- ERRORS: P0002 for "no such course", "not yours" and "not in a state that
 -- allows this" alike, as upsert_session_record does. Retrying a call that
--- already succeeded returns the current state and rewrites nothing; in
--- particular completed_at does not move.
+-- already succeeded succeeds again and never moves completed_at; the one thing
+-- it may still change is to archive the bride, as above.
 --
 -- ACCESS LOG: not written here. lib/data/courses.ts logs through its wrapper,
 -- as every other mutation does; see "Residual risk" in lib/data/README.md.
@@ -124,21 +142,20 @@ begin
     and s.status = 'planned'
     and s.deleted_at is null;
 
-  if v_status = 'completed' then
-    return query select p_course_id, v_bride_id, 'completed'::text, v_outstanding, v_bride_status;
-    return;
+  if v_status = 'active' then
+    if v_outstanding > coalesce(p_acknowledged_outstanding, 0) then
+      return query select p_course_id, v_bride_id, 'outstanding'::text, v_outstanding, v_bride_status;
+      return;
+    end if;
+
+    update public.course c
+    set status = 'completed', completed_at = now()
+    where c.id = p_course_id and c.tenant_id = v_uid;
   end if;
 
-  if v_outstanding > coalesce(p_acknowledged_outstanding, 0) then
-    return query select p_course_id, v_bride_id, 'outstanding'::text, v_outstanding, v_bride_status;
-    return;
-  end if;
-
-  update public.course c
-  set status = 'completed', completed_at = now()
-  where c.id = p_course_id and c.tenant_id = v_uid;
-
-  if not exists (
+  -- Reached for an already completed course too (see MORE THAN ONE COURSE).
+  -- Never from `cancelled`: she did not finish.
+  if v_bride_status in ('lead', 'active', 'paused') and not exists (
     select 1 from public.course o
     where o.bride_id = v_bride_id
       and o.tenant_id = v_uid
@@ -158,10 +175,10 @@ $fn$;
 
 comment on function public.complete_course(uuid, integer) is
   'Completes an active course and, when it was her last open one, archives the '
-  'bride - one transaction (G2, issue #14). With planned sessions left it changes '
+  'bride unless she is cancelled - one transaction (G2, issue #14). With planned sessions left it changes '
   'nothing and returns outcome ''outstanding'' unless the caller acknowledges '
-  'that many; it never alters a session. security invoker. Reversed by '
-  'reopen_course.';
+  'that many; it never alters a session. Repeating it never moves completed_at. security '
+  'invoker. Undone by reopen_course.';
 
 create function public.reopen_course(p_course_id uuid)
 returns table (
@@ -193,6 +210,8 @@ begin
     and b.deleted_at is null
   for update;
 
+  -- The bride lock already serialises this against complete_course; this one is
+  -- for any other writer of course.status between this read and the update.
   select c.status into v_status
   from public.course c
   where c.id = p_course_id
@@ -225,9 +244,10 @@ end
 $fn$;
 
 comment on function public.reopen_course(uuid) is
-  'The inverse of complete_course (G2, issue #14): the course is active again '
-  'with completed_at null, and an archived bride returns to active. Sessions '
-  'were never altered, so nothing else needs restoring. security invoker.';
+  'Undoes complete_course (G2, issue #14): the course is active again with '
+  'completed_at null, its sessions never having been altered. An archived bride '
+  'returns to active, whatever she was before; any other bride status is left '
+  'alone. security invoker.';
 
 -- Revoked by name as well as from PUBLIC: Supabase's default privileges can
 -- grant EXECUTE on new public functions directly (#31, 0005).

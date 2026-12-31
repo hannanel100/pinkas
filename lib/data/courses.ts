@@ -395,6 +395,10 @@ const CONFIRM = "session.confirm";
  * New session ids are generated here, server-side, never taken from input;
  * existing ids come from her own rows as just read. Idempotent on retry: a
  * second call finds the sessions the first created and moves them instead.
+ *
+ * The status check and the write are separate requests. If `completeCourse`
+ * commits between them, these sessions land on a completed course as `planned`,
+ * unacknowledged. Accepted; migration 0008 says why it is harmless on Today.
  */
 export const confirmSchedule = defineMutation(
   { resource: "schedule", action: "update", subjects: "per-bride" },
@@ -470,7 +474,10 @@ export const confirmSchedule = defineMutation(
 export type CompleteCourseResult =
   | Result<{
       readonly courseId: Uuid;
-      /** `false` while she has another draft or active course: she is still being taught. */
+      /**
+       * `false` while she has another draft or active course, since she is still
+       * being taught, and for a `cancelled` bride, who stays cancelled.
+       */
       readonly brideArchived: boolean;
       /** Planned sessions left in place, never held. */
       readonly outstandingSessions: number;
@@ -485,14 +492,16 @@ const COMPLETE = "rpc.complete_course";
  *
  * * **Outstanding `planned` sessions: refused until acknowledged.** Finishing
  *   early by agreement is hers to decide; doing it unknowingly is not. The
- *   acknowledgement is the count she was shown, so it cannot cover sessions
- *   added since. The sessions are left exactly as they are, which keeps "all
+ *   acknowledgement is the count she was shown, so it cannot cover a larger
+ *   number since. It is a count, not a list: one session held and another added
+ *   in between still matches. The sessions are left exactly as they are, which keeps "all
  *   sessions held, before the deadline" (PRD §12) computable.
  * * **Reversible** with `reopenCourse`.
- * * A bride with another open course is not archived.
+ * * A bride with another open course is not archived, nor is a `cancelled` one.
  *
  * A bare `{ ok: false }` is a course that is not hers, or is a draft or
- * cancelled. Repeating a completed call succeeds and changes nothing.
+ * cancelled. Repeating a completed call succeeds and leaves the course as it is;
+ * it archives the bride if the other course that kept her active is now gone.
  */
 export const completeCourse = defineMutation(
   { resource: "course", action: "update", subjects: "per-bride" },
@@ -530,9 +539,10 @@ export const completeCourse = defineMutation(
 const REOPEN = "rpc.reopen_course";
 
 /**
- * Undoes `completeCourse`: the course is `active` again, `completed_at` is
- * cleared, and an archived bride returns to `active`. Sessions were never
- * altered, so the course ranks on Today exactly as it would have.
+ * Undoes `completeCourse`: the course is `active` again and `completed_at` is
+ * cleared. Sessions were never altered, so it ranks on Today exactly as it would
+ * have. An archived bride returns to `active`, even if she was a `lead` or
+ * `paused` before; any other status, `cancelled` included, is left alone.
  */
 export const reopenCourse = defineMutation(
   { resource: "course", action: "update", subjects: "per-bride" },
