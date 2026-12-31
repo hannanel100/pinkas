@@ -1,5 +1,5 @@
 -- =============================================================
--- 0008 — complete_course / reopen_course, and Today without finished courses
+-- 0009 — complete_course / reopen_course, and Today without finished courses
 -- Issue #14 (story G2). Relates to SDD §3.5, §8.1, §12.1, ADR-0002.
 --
 -- Expand-only (docs/runbooks/migrations.md): two new functions, and

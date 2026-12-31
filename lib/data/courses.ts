@@ -398,7 +398,7 @@ const CONFIRM = "session.confirm";
  *
  * The status check and the write are separate requests. If `completeCourse`
  * commits between them, these sessions land on a completed course as `planned`,
- * unacknowledged. Accepted; migration 0008 says why it is harmless on Today.
+ * unacknowledged. Accepted; migration 0009 says why it is harmless on Today.
  */
 export const confirmSchedule = defineMutation(
   { resource: "schedule", action: "update", subjects: "per-bride" },
@@ -488,7 +488,7 @@ const COMPLETE = "rpc.complete_course";
 
 /**
  * Completes an active course and archives its bride (G2), in one transaction
- * (migration 0008, where the decisions below are argued).
+ * (migration 0009, where the decisions below are argued).
  *
  * * **Outstanding `planned` sessions: refused until acknowledged.** Finishing
  *   early by agreement is hers to decide; doing it unknowingly is not. The

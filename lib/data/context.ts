@@ -123,6 +123,8 @@ const SELF_LOGGING_RPCS: ReadonlySet<string> = new Set<SelfLoggingRpc>([
  */
 const NO_SUBJECT_RESOURCES: ReadonlySet<AccessResource> = new Set<AccessResource>([
   "instructor",
+  // Templates (#11): a curriculum names no bride.
+  "curriculum",
 ]);
 
 /**
@@ -138,10 +140,48 @@ const NO_SUBJECT_RESOURCES: ReadonlySet<AccessResource> = new Set<AccessResource
 export type NoSubjectRpcs = {
   /** Migration 0002 — the signup seed; returns the caller's own ids. */
   readonly bootstrap_instructor: Readonly<Record<string, unknown>>;
+  // Migration 0008 — curriculum templates. `schema.test.sql` asserts these
+  // touch `curriculum` and `curriculum_topic` and no other relation.
+  readonly list_curricula: { readonly p_include_archived: boolean };
+  readonly get_curriculum: { readonly p_curriculum_id: Uuid };
+  readonly create_curriculum: {
+    readonly p_name: string;
+    readonly p_description: string | null;
+    readonly p_default_session_count: number;
+    readonly p_default_price: string | null;
+  };
+  readonly add_curriculum_topic: {
+    readonly p_curriculum_id: Uuid;
+    readonly p_title: string;
+    readonly p_description: string | null;
+    readonly p_estimated_minutes: number | null;
+  };
+  readonly update_curriculum_topic: {
+    readonly p_topic_id: Uuid;
+    readonly p_title: string;
+    readonly p_description: string | null;
+    readonly p_estimated_minutes: number | null;
+  };
+  readonly reorder_curriculum_topics: {
+    readonly p_curriculum_id: Uuid;
+    readonly p_topic_ids: readonly Uuid[];
+  };
+  readonly duplicate_curriculum: { readonly p_curriculum_id: Uuid; readonly p_name: string };
+  readonly archive_curriculum: { readonly p_curriculum_id: Uuid };
 };
-const NO_SUBJECT_RPCS: ReadonlySet<string> = new Set<keyof NoSubjectRpcs>([
+/** Exported for `context.test.ts`, which pins it; the check uses the private set. */
+export const NO_SUBJECT_RPC_NAMES: readonly (keyof NoSubjectRpcs)[] = Object.freeze([
   "bootstrap_instructor",
-]);
+  "list_curricula",
+  "get_curriculum",
+  "create_curriculum",
+  "add_curriculum_topic",
+  "update_curriculum_topic",
+  "reorder_curriculum_topics",
+  "duplicate_curriculum",
+  "archive_curriculum",
+] as const);
+const NO_SUBJECT_RPCS: ReadonlySet<string> = new Set(NO_SUBJECT_RPC_NAMES);
 
 type RpcResult = { readonly data: unknown; readonly error: { readonly code?: string } | null };
 

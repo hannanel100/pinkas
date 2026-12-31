@@ -13,6 +13,16 @@ import {
   recomputeSchedule,
   reopenCourse,
 } from "./courses";
+import {
+  addTopic,
+  archiveCurriculum,
+  createCurriculum,
+  duplicateCurriculum,
+  getCurriculum,
+  listCurricula,
+  reorderTopics,
+  updateTopic,
+} from "./curricula";
 import { bootstrapInstructor } from "./instructor";
 import { getCoursePayments, getFinances, recordPayment } from "./payments";
 import { readSessionRecords, upsertSessionRecord } from "./records";
@@ -27,7 +37,8 @@ import { getTodayScreen } from "./today";
  *   PINKAS_IT_JWT_SECRET      PostgREST's jwt-secret
  *   PINKAS_IT_DATABASE_URL    superuser URL of the same database, for assertions
  *
- * Skipped otherwise; wiring it into CI is `qa`'s (ci.yml).
+ * Skipped otherwise. scripts/integration-stack.sh starts both and prints these;
+ * `pnpm run test:integration`, which CI runs, fails if anything here is skipped.
  *
  * The superuser connection only READS, to assert what the data layer wrote —
  * above all the access log. Every fixture is created through `lib/data/`.
@@ -54,6 +65,11 @@ function sql(query: string): string {
 
 const A = randomUUID();
 const B = randomUUID();
+// Relative to today: a fixed date passes, and then no slot can be proposed.
+const daysFromNow = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+const WEDDING = daysFromNow(90);
+const DEADLINE = daysFromNow(90 - 14);
+const REBOOKED = daysFromNow(70);
 const NOTE = `secret note ${randomUUID()}`;
 const templates = [{ name: "reminder", body: "שלום {{bride_name}}, נתראה ב-{{date}}" }];
 const curriculum = {
@@ -87,7 +103,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
 
   it("creates a bride, a course with a snapshot, and confirms a proposed schedule", async () => {
     as(A);
-    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: "2036-12-20" as never });
+    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: WEDDING as never });
     expect(bride.ok).toBe(true);
     brideA = (bride as { value: { id: string } }).value.id;
     expect(sql(`select phone from bride where id = '${brideA}'`)).toBe("+972547654321");
@@ -97,7 +113,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     expect(course.ok).toBe(true);
     courseA = (course as { value: { id: string } }).value.id;
     expect(sql(`select target_end_date || ' ' || agreed_price || ' ' || status || ' ' || jsonb_array_length(curriculum_snapshot->'topics') from course where id = '${courseA}'`))
-      .toBe("2036-12-06 2400.50 draft 3");
+      .toBe(`${DEADLINE} 2400.50 draft 3`);
 
     const proposal = await recomputeSchedule(courseA, { cadence: { kind: "perWeek", n: 1 } });
     expect(proposal.ok).toBe(true);
@@ -149,12 +165,12 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     as(A);
     const s = sessions[1]!.id;
     await expect(cancel(s)).resolves.toMatchObject({ ok: true });
-    const r = await reschedule(s, { date: "2036-11-30" as never, time: "10:15" });
+    const r = await reschedule(s, { date: REBOOKED as never, time: "10:15" });
     expect(r.ok).toBe(true);
     expect(sql(`select status from session where id = '${s}'`)).toBe("cancelled");
     expect(
       sql(`select to_char(scheduled_at at time zone 'Asia/Jerusalem', 'YYYY-MM-DD HH24:MI') || ' ' || is_pinned from session where rescheduled_from_session_id = '${s}'`),
-    ).toBe("2036-11-30 10:15 true");
+    ).toBe(`${REBOOKED} 10:15 true`);
   });
 
   it("Today is one RPC whose log rows are written in-database", async () => {
@@ -263,7 +279,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
       upsertSessionRecord({ sessionId: sessions[2]!.id, coveredTopicIds: [], privateNote: "x", needsReviewNote: null }),
     ).resolves.toStrictEqual({ ok: false });
     await expect(
-      confirmSchedule({ courseId: courseA, slots: [{ orderIndex: 3, date: "2036-11-01" as never }], time: "09:00" }),
+      confirmSchedule({ courseId: courseA, slots: [{ orderIndex: 3, date: daysFromNow(41) as never }], time: "09:00" }),
     ).resolves.toStrictEqual({ ok: false });
     await expect(completeCourse(courseA, { acknowledgedOutstanding: 1000 })).resolves.toStrictEqual({ ok: false });
     await expect(reopenCourse(courseA)).resolves.toStrictEqual({ ok: false });
@@ -272,18 +288,115 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     await expect(createCourse({ brideId: brideA, curriculumId: curB })).resolves.toEqual({ ok: false, invalid: ["brideId"] });
     const paymentsBefore = sql("select count(*) from payment");
     await expect(
-      recordPayment({ courseId: courseA, amount: "1", method: "cash", payer: "bride", paidAt: "2026-01-01" }),
+      recordPayment({ courseId: courseA, amount: "1", method: "cash", payer: "bride", paidAt: daysFromNow(-10) }),
     ).resolves.toEqual({ ok: false, invalid: ["courseId"] });
     expect(sql("select count(*) from payment")).toBe(paymentsBefore);
     await expect(getCoursePayments(courseA)).resolves.toBeNull();
     await expect(getFinances()).resolves.toBeNull();
-    // RLS alone, without the tenant filter in the code
-    const raw = await postgrestClient(URL_!, SECRET!, { sub: B, role: "authenticated" }).from("payment").select("id");
-    expect(raw).toMatchObject({ error: null, data: [] });
+    // RLS alone, on every tenant table, without the tenant filter in the code —
+    // which would otherwise hide a broken policy. 42501: no grant to read at all.
+    const tables = sql(`select table_name from information_schema.columns join information_schema.tables using (table_schema, table_name)
+      where table_schema = 'public' and column_name = 'tenant_id' and table_type = 'BASE TABLE'`).split("\n");
+    expect(tables).toEqual(expect.arrayContaining(["bride", "course", "session", "session_record", "payment", "access_log"]));
+    const raw = postgrestClient(URL_!, SECRET!, { sub: B, role: "authenticated" });
+    for (const table of tables) {
+      const { data, error } = await raw.from(table).select("tenant_id").neq("tenant_id", B);
+      expect([table, error?.code === "42501" ? [] : (error ?? data)]).toEqual([table, []]);
+    }
+    await expect(raw.from("instructor").select("id")).resolves.toMatchObject({ error: null, data: [{ id: B }] });
     await expect(getTodayScreen()).resolves.toMatchObject({ risk: [], onTrackCount: 0, sessionsToday: [] });
 
     expect(sql(`select status || ' ' || coalesce(to_char(scheduled_at, 'YYYY'), '-') from session where id = '${sessions[2]!.id}'`)).toMatch(/^planned 20\d\d$/);
     expect(sql(`select count(*) from session_record where tenant_id = '${B}'`)).toBe("0");
+    expect(sql(`select count(*) from access_log where tenant_id = '${B}'`)).toBe("0");
+  });
+
+  it("curricula: adds, edits and reorders topics; a genuine duplicate still fails at commit (#11)", async () => {
+    as(A);
+    const created = await createCurriculum({ name: "מסלול חדש", defaultPrice: "1800.50" });
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    // in parallel: the row lock hands each its own position
+    const added = await Promise.all(["א", "ב", "ג", "ד"].map((title) => addTopic({ curriculumId: id, title })));
+    expect(added.every((r) => r.ok)).toBe(true);
+    const before = (await getCurriculum(id))!;
+    expect(before).toMatchObject({ defaultPrice: "1800.50", defaultSessionCount: 8, isArchived: false });
+    expect(before.topics.map((t) => t.orderIndex)).toEqual([1, 2, 3, 4]);
+
+    // every position changes hands, so the UPDATE collides with itself midway
+    const reversed = before.topics.map((t) => t.id).reverse();
+    await expect(reorderTopics({ curriculumId: id, topicIds: reversed })).resolves.toEqual({ ok: true, value: { id } });
+    const after = (await getCurriculum(id))!;
+    expect(after.topics.map((t) => [t.id, t.orderIndex])).toEqual(reversed.map((t, i) => [t, i + 1]));
+
+    // a stale list is refused, and a duplicate written past the RPC fails
+    await expect(reorderTopics({ curriculumId: id, topicIds: reversed.slice(1) })).resolves.toStrictEqual({ ok: false });
+    await expect(
+      reorderTopics({ curriculumId: id, topicIds: [reversed[0]!, reversed[0]!, reversed[1]!, reversed[2]!] }),
+    ).resolves.toStrictEqual({ ok: false });
+    const direct = await postgrestClient(URL_!, SECRET!, state.claims)
+      .from("curriculum_topic").update({ order_index: 1 }).eq("id", reversed[1]!);
+    expect(direct.error?.code).toBe("23505");
+
+    await expect(
+      updateTopic({ topicId: reversed[0]!, title: "ערוך", description: "פירוט", estimatedMinutes: 45 }),
+    ).resolves.toMatchObject({ ok: true });
+    expect((await getCurriculum(id))!.topics[0]).toEqual({
+      id: reversed[0], orderIndex: 1, title: "ערוך", description: "פירוט", estimatedMinutes: 45,
+    });
+  });
+
+  it("curricula: a duplicate is independent both ways, and archiving keeps course provenance (#11)", async () => {
+    as(A);
+    const source = sql(`select curriculum_id from course where id = '${courseA}'`);
+    const bytes = (id: string) =>
+      sql(`select c::text from curriculum c where id = '${id}' union all (select t::text from curriculum_topic t where curriculum_id = '${id}' order by id)`);
+    const courseBefore = sql(`select c::text from course c where id = '${courseA}'`);
+
+    const original = bytes(source);
+    const made = await duplicateCurriculum({ curriculumId: source, name: "עותק" });
+    if (!made.ok) throw new Error("duplicate failed");
+    const copy = made.value.id;
+    const copied = (await getCurriculum(copy))!;
+    expect(copied.topics.map((t) => t.title)).toEqual(["א", "ב", "ג"]);
+    await updateTopic({ topicId: copied.topics[0]!.id, title: "שונה", description: null, estimatedMinutes: null });
+    await addTopic({ curriculumId: copy, title: "נוסף" });
+    await reorderTopics({ curriculumId: copy, topicIds: (await getCurriculum(copy))!.topics.map((t) => t.id).reverse() });
+    expect(bytes(source)).toBe(original);
+
+    const copyBytes = bytes(copy);
+    const src = (await getCurriculum(source))!;
+    await updateTopic({ topicId: src.topics[0]!.id, title: "מקור שונה", description: null, estimatedMinutes: 10 });
+    await reorderTopics({ curriculumId: source, topicIds: src.topics.map((t) => t.id).reverse() });
+    await expect(archiveCurriculum(source)).resolves.toEqual({ ok: true, value: { id: source } });
+    expect(bytes(copy)).toBe(copyBytes);
+
+    expect(sql(`select c::text from course c where id = '${courseA}'`)).toBe(courseBefore);
+    await expect(getCurriculum(source)).resolves.toMatchObject({ isArchived: true, name: "מסלול" });
+    expect((await listCurricula()).map((c) => c.id)).not.toContain(source);
+    expect((await listCurricula({ includeArchived: true })).find((c) => c.id === source)).toMatchObject({
+      isArchived: true, topicCount: 3,
+    });
+  });
+
+  it("curricula: another tenant's are unreachable (#11)", async () => {
+    const source = sql(`select curriculum_id from course where id = '${courseA}'`);
+    const topics = sql(`select string_agg(id::text, ',' order by order_index) from curriculum_topic where curriculum_id = '${source}'`).split(",");
+    const all = `select md5(string_agg(t::text, '|' order by id)) from (select id, c::text t from curriculum c where tenant_id = '${A}' union all select id, k::text from curriculum_topic k where tenant_id = '${A}') t`;
+    const before = sql(all);
+    as(B);
+    await expect(getCurriculum(source)).resolves.toBeNull();
+    expect((await listCurricula({ includeArchived: true })).map((c) => c.id)).not.toContain(source);
+    await expect(addTopic({ curriculumId: source, title: "x" })).resolves.toStrictEqual({ ok: false });
+    await expect(updateTopic({ topicId: topics[0]!, title: "x", description: null, estimatedMinutes: null })).resolves.toStrictEqual({ ok: false });
+    await expect(reorderTopics({ curriculumId: source, topicIds: topics })).resolves.toStrictEqual({ ok: false });
+    await expect(duplicateCurriculum({ curriculumId: source, name: "x" })).resolves.toStrictEqual({ ok: false });
+    await expect(archiveCurriculum(source)).resolves.toStrictEqual({ ok: false });
+    // past lib/data/, straight at the table with her own tenant_id
+    const squat = await postgrestClient(URL_!, SECRET!, state.claims)
+      .from("curriculum_topic").insert({ tenant_id: B, curriculum_id: source, order_index: 99, title: "x" });
+    expect(squat.error?.code).toBe("23503");
+    expect(sql(all)).toBe(before);
     expect(sql(`select count(*) from access_log where tenant_id = '${B}'`)).toBe("0");
   });
 
@@ -293,7 +406,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     as(C);
     await bootstrapInstructor({ fullName: "מדריכה", phone: "050-333-3333", templates, curriculum });
     const curId = sql(`select id from curriculum where tenant_id = '${C}'`);
-    const bride = await createBride({ firstName: "רות", weddingDate: "2036-12-20" as never });
+    const bride = await createBride({ firstName: "רות", weddingDate: WEDDING as never });
     if (!bride.ok) throw new Error("fixture bride");
     const brideC = bride.value.id;
     const course = await createCourse({ brideId: brideC, curriculumId: curId });
@@ -301,7 +414,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     const courseC = course.value.id;
     const confirmed = await confirmSchedule({
       courseId: courseC,
-      slots: [1, 2, 3].map((n) => ({ orderIndex: n, date: `2036-11-0${n + 2}` as never })),
+      slots: [1, 2, 3].map((n) => ({ orderIndex: n, date: daysFromNow(42 + n) as never })),
       time: "18:00",
     });
     if (!confirmed.ok) throw new Error("fixture sessions");

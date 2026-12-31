@@ -75,6 +75,14 @@ const EXPECTED: Readonly<Record<string, string>> = {
   "records.upsertSessionRecord": "mutation session_record per-bride",
   "today.getTodayScreen": "read today_screen database",
   "instructor.bootstrapInstructor": "mutation instructor none",
+  "curricula.listCurricula": "read curriculum none",
+  "curricula.getCurriculum": "read curriculum none",
+  "curricula.createCurriculum": "mutation curriculum none",
+  "curricula.duplicateCurriculum": "mutation curriculum none",
+  "curricula.archiveCurriculum": "mutation curriculum none",
+  "curricula.addTopic": "mutation curriculum none",
+  "curricula.updateTopic": "mutation curriculum none",
+  "curricula.reorderTopics": "mutation curriculum none",
 };
 
 const modules = readdirSync(DIR)
