@@ -29,7 +29,7 @@ subjected nobody"; it does not catch "subjected three of the five brides returne
 per-module tests do.
 
 `logAccess` (`audit.ts`) has no free-text slot: closed action/resource unions, uuids only. When
-migration 0009 (#53) revokes `INSERT on access_log` from `authenticated`, its one insert becomes
+#53's access-log migration revokes `INSERT on access_log` from `authenticated`, its one insert becomes
 `rpc("log_access", …)`.
 
 The actor is a source literal in the resolver. `requireInstructorContext` **refuses** any session
@@ -99,7 +99,7 @@ the form has to disable its button while pending, and must not retry on its own.
 
 ## The portal — not here yet
 
-`portal.ts` arrives with **#53** (migration 0008: the `portal_reader` Postgres login, reached
+`portal.ts` arrives with **#53** (its `portal_database_login` migration: the `portal_reader` Postgres login, reached
 through Supavisor via `PORTAL_DATABASE_URL`) and **#54** (the `/p#<token>` fragment link and the
 form-POST exchange to `/p/session`). Per ADR-0010 and ADR-0011:
 
