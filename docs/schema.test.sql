@@ -26,6 +26,10 @@ insert into session_record (session_id, tenant_id, private_note, needs_review_no
   ('a3000000-0000-4000-8000-000000000001', :A, 'A private note', 'A review note'),
   ('b3000000-0000-4000-8000-000000000001', :B, 'B private note', 'B review note');
 
+insert into payment (id, tenant_id, course_id, amount, method, paid_at) values
+  ('a4000000-0000-4000-8000-000000000001', :A, 'a2000000-0000-4000-8000-000000000001', 100, 'bit',  current_date),
+  ('b4000000-0000-4000-8000-000000000001', :B, 'b2000000-0000-4000-8000-000000000001', 200, 'cash', current_date);
+
 -- risk-tier fixtures, all under tenant A
 insert into bride (id, tenant_id, first_name, wedding_date, status) values
   ('a1000000-0000-4000-8000-0000000000c1', :A, 'Crit',   current_date + 28,  'active'),
@@ -125,6 +129,25 @@ begin
   update bride set first_name = 'Hacked' where id = 'b1000000-0000-4000-8000-000000000001';
   get diagnostics n = row_count;
   if n <> 0 then raise exception 'FAIL: updated % of tenant B rows', n; end if;
+
+  -- 6b. payments (#12): another tenant's are invisible by primary key, cannot
+  -- be changed, and cannot be written in her name
+  select count(*) into n from payment where id = 'b4000000-0000-4000-8000-000000000001';
+  if n <> 0 then raise exception 'FAIL: tenant A read a tenant B payment by id'; end if;
+  select count(*) into n from payment where id = 'a4000000-0000-4000-8000-000000000001';
+  if n <> 1 then raise exception 'FAIL: tenant A cannot read its own payment'; end if;
+  update payment set amount = 1 where id = 'b4000000-0000-4000-8000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'FAIL: updated % of tenant B payments', n; end if;
+  delete from payment where id = 'b4000000-0000-4000-8000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'FAIL: deleted % of tenant B payments', n; end if;
+  begin
+    insert into payment (tenant_id, course_id, amount, method, paid_at) values
+      ('b0000000-0000-4000-8000-000000000002', 'b2000000-0000-4000-8000-000000000001', 1, 'cash', current_date);
+    raise exception 'FAIL: WITH CHECK allowed a payment under a foreign tenant_id';
+  exception when insufficient_privilege then null;
+  end;
 
   -- 7. access_log is append-only for instructors
   insert into access_log (tenant_id, actor_kind, actor_id, bride_id, action, resource)
