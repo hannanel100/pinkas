@@ -244,6 +244,8 @@ Holds identity, contact, `wedding_date` (+ `wedding_date_source`, §9.1), `refer
 
 Carries `curriculum_snapshot jsonb`, frozen at creation ([ADR-0004](./adr/0004-curriculum-snapshot.md)), `buffer_days`, `target_end_date` (the effective deadline, §7.2), `agreed_price`, and `status`. G2 ("mark complete → archive") is `status = 'completed'` plus `completed_at`.
 
+Completion goes through `complete_course` (migration 0008), which sets the course and the bride in one transaction. The bride is archived only when no other course of hers is `draft` or `active`. If sessions are still `planned` it changes nothing and returns how many, until the caller acknowledges that number; it never alters those sessions, so a completed course with a `planned` session is one that ended before every session was held. `completed_at` records when she marked it, not when teaching ended: "finished before the deadline" (PRD §12) is read from the last `done` session. `reopen_course` is the inverse.
+
 `curriculum_id` is `on delete set null`: deleting a template must never destroy the history of courses taught from it. The snapshot means nothing is lost when it happens.
 
 ### 3.6 `session` and `session_record`

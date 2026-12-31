@@ -63,6 +63,8 @@ const EXPECTED: Readonly<Record<string, string>> = {
   "courses.createCourse": "mutation course per-bride",
   "courses.recomputeSchedule": "read schedule per-bride",
   "courses.confirmSchedule": "mutation schedule per-bride",
+  "courses.completeCourse": "mutation course per-bride",
+  "courses.reopenCourse": "mutation course per-bride",
   "sessions.markDone": "mutation session per-bride",
   "sessions.cancel": "mutation session per-bride",
   "sessions.reschedule": "mutation session per-bride",

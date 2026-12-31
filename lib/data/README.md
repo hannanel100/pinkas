@@ -44,7 +44,7 @@ Postgres message can quote the row that failed. Credentials travel as `Secret<T>
 | Module | Exports | Logged as |
 |---|---|---|
 | `brides.ts` | `listBrides(filter?)`, `getBrideCard(id)`, `createBride(input)` | `bride`; `bride_card` + `session_record` (same request id) |
-| `courses.ts` | `createCourse(input)` (snapshot), `recomputeSchedule(courseId, options)` (proposal, writes nothing), `confirmSchedule(input)` | `course`; `schedule` |
+| `courses.ts` | `createCourse(input)` (snapshot), `recomputeSchedule(courseId, options)` (proposal, writes nothing), `confirmSchedule(input)`, `completeCourse(id, { acknowledgedOutstanding })`, `reopenCourse(id)` (migration 0008) | `course`; `schedule` |
 | `sessions.ts` | `markDone(id)`, `cancel(id)`, `reschedule(id, target)` | `session` |
 | `records.ts` | `readSessionRecords(ids)`, `upsertSessionRecord(input)` — private data, ADR-0009 | `session_record` (reads in-database) |
 | `today.ts` | `getTodayScreen()` — one RPC; risk via `assessRisk()`, ADR-0008 | `today_screen` (in-database) |
@@ -76,13 +76,14 @@ token outlives the cookie only on a device that still holds the cookie.
 
 ## Residual risk — non-atomic mutations
 
-Three mutations take more than one PostgREST call, so they are not one transaction:
+These mutations take more than one PostgREST call, so they are not one transaction:
 
 | Function | Calls | What a failure between them can leave |
 |---|---|---|
 | `courses.confirmSchedule` | session upsert, then course activation, then the log row | sessions written, course still `draft`; or both written and no `access_log` row |
 | `sessions.reschedule` | find replacement, insert/update it, retire the original, then the log row | a replacement beside a still-`planned` original (inflates `sessions_remaining` — the safe direction for risk); or written and unlogged |
 | `records.upsertSessionRecord` | ownership lookup, the RPC, then the log row | the note written and its `update` row missing |
+| `courses.completeCourse`, `courses.reopenCourse` | the RPC (course and bride together, atomic), then the log row | the state changed and its `update` row missing; a retry changes nothing and writes the row |
 
 Each converges on retry (the first two find what the earlier attempt wrote), and in every case the
 *data* is the caller's own, under RLS. What can be lost is the application-written log row for a

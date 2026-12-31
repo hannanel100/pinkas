@@ -60,6 +60,8 @@ import {
  * `proposeSchedule()` from `lib/domain/scheduling.ts` with `today` injected;
  * it writes nothing (§7.5 — "the algorithm proposes, it does not decide").
  * `confirmSchedule` writes what she confirmed.
+ *
+ * `completeCourse` and `reopenCourse` close and reopen a course (G2).
  */
 
 export type { CurriculumSnapshotV1, SnapshotTopic } from "./internal/snapshot";
@@ -454,5 +456,96 @@ export const confirmSchedule = defineMutation(
 
     ctx.subject(course.brideId);
     return ok({ sessionIds: rows.map((r) => r.id) });
+  },
+);
+
+/* ── completeCourse / reopenCourse ───────────────────────────────────────── */
+
+/**
+ * `{ ok: false, outstandingSessions }` is the one refusal that says why: the
+ * course is hers and active, and that many sessions are still `planned`.
+ * Nothing was changed. Show her the number and, if she agrees, call again with
+ * it as `acknowledgedOutstanding`.
+ */
+export type CompleteCourseResult =
+  | Result<{
+      readonly courseId: Uuid;
+      /** `false` while she has another draft or active course: she is still being taught. */
+      readonly brideArchived: boolean;
+      /** Planned sessions left in place, never held. */
+      readonly outstandingSessions: number;
+    }>
+  | { readonly ok: false; readonly outstandingSessions: number };
+
+const COMPLETE = "rpc.complete_course";
+
+/**
+ * Completes an active course and archives its bride (G2), in one transaction
+ * (migration 0008, where the decisions below are argued).
+ *
+ * * **Outstanding `planned` sessions: refused until acknowledged.** Finishing
+ *   early by agreement is hers to decide; doing it unknowingly is not. The
+ *   acknowledgement is the count she was shown, so it cannot cover sessions
+ *   added since. The sessions are left exactly as they are, which keeps "all
+ *   sessions held, before the deadline" (PRD §12) computable.
+ * * **Reversible** with `reopenCourse`.
+ * * A bride with another open course is not archived.
+ *
+ * A bare `{ ok: false }` is a course that is not hers, or is a draft or
+ * cancelled. Repeating a completed call succeeds and changes nothing.
+ */
+export const completeCourse = defineMutation(
+  { resource: "course", action: "update", subjects: "per-bride" },
+  async (
+    ctx,
+    courseId: string,
+    options: { readonly acknowledgedOutstanding?: number } = {},
+  ): Promise<CompleteCourseResult> => {
+    const id = parseUuid(courseId);
+    const acknowledged = options?.acknowledgedOutstanding ?? 0;
+    if (!id || !Number.isInteger(acknowledged) || acknowledged < 0 || acknowledged > 1000) {
+      return notOk;
+    }
+    const { data, error } = await ctx.db
+      .rpc("complete_course", { p_course_id: id, p_acknowledged_outstanding: acknowledged })
+      .single();
+    if (error) {
+      if (error.code === "P0002") return notOk;
+      fail(COMPLETE, error);
+    }
+    const row = asRow(COMPLETE, data);
+    const outcome = enumField(COMPLETE, row, "outcome", ["completed", "outstanding"]);
+    const outstandingSessions = intField(COMPLETE, row, "outstanding_sessions");
+    // Logged on the refusal too: the count is a fact about this bride.
+    ctx.subject(uuidField(COMPLETE, row, "bride_id"));
+    if (outcome === "outstanding") return { ok: false, outstandingSessions };
+    return ok({
+      courseId: uuidField(COMPLETE, row, "course_id"),
+      brideArchived: stringField(COMPLETE, row, "bride_status") === "completed",
+      outstandingSessions,
+    });
+  },
+);
+
+const REOPEN = "rpc.reopen_course";
+
+/**
+ * Undoes `completeCourse`: the course is `active` again, `completed_at` is
+ * cleared, and an archived bride returns to `active`. Sessions were never
+ * altered, so the course ranks on Today exactly as it would have.
+ */
+export const reopenCourse = defineMutation(
+  { resource: "course", action: "update", subjects: "per-bride" },
+  async (ctx, courseId: string): Promise<Result<{ courseId: Uuid }>> => {
+    const id = parseUuid(courseId);
+    if (!id) return notOk;
+    const { data, error } = await ctx.db.rpc("reopen_course", { p_course_id: id }).single();
+    if (error) {
+      if (error.code === "P0002") return notOk;
+      fail(REOPEN, error);
+    }
+    const row = asRow(REOPEN, data);
+    ctx.subject(uuidField(REOPEN, row, "bride_id"));
+    return ok({ courseId: uuidField(REOPEN, row, "course_id") });
   },
 );
