@@ -134,11 +134,117 @@ if [[ "${SCHEMA_TEST_AS_MIGRATOR:-0}" == "1" ]]; then
   echo "migration role: pinkas_migrator (non-superuser, SCHEMA_TEST_AS_MIGRATOR=1)"
   psql_args+=(-f docs/schema.bootstrap.migrator.sql)
 fi
+# Non-vacuity guard (#53). From portal_database_login on, the migrations revoke every default
+# privilege the bootstrap emulates, so nothing in the finished database shows
+# whether the emulation ever ran — and without it, "a new table grants
+# nothing to service_role / anon / authenticated" would pass on any plain
+# Postgres. Assert it here, as the migration role, before the first migration.
+psql_args+=(-c "do \$\$ begin
+  if not exists (
+    select 1 from pg_default_acl d, aclexplode(d.defaclacl) a
+    where d.defaclrole = current_user::regrole
+      and d.defaclnamespace = 'public'::regnamespace
+      and d.defaclobjtype = 'r'
+      and a.grantee = 'service_role'::regrole
+      and a.privilege_type = 'SELECT')
+  then
+    raise exception 'FAIL: the bootstrap does not emulate Supabase''s default privileges for the migration role';
+  end if;
+end \$\$")
 for path in "${migrations[@]}"; do
   psql_args+=(-f "$path")
 done
 psql_args+=(-c "reset role" -f docs/schema.test.sql)
 
 psql "${psql_args[@]}"
+
+# --------------------------------------------------------------------------
+# Negative scenario (security reviews of #61): the portal-login migration must
+# REFUSE to adopt a pre-existing portal_owner / portal_reader that carries
+# anything a freshly created one would not — a member (through `authenticated`
+# a tenant would read every tenant's brides via the `to portal_owner`
+# policies), a login, a grant, a role setting. The suite above can only see the
+# state after a successful apply, so this builds a scratch database on the same
+# server up to the migration before it (roles are cluster-wide, so the portal
+# roles already exist), plants one excess at a time and expects the matching
+# refusal. The migration is one transaction, so a refusal leaves the scratch
+# database as it was. The last case plants nothing and must SUCCEED: it proves
+# the refusals came from what was planted, and that a second run on one cluster
+# still works. Applied as the connecting role in both modes.
+#
+# The migration is found by its descriptive name, not its number, which is
+# only final at merge (docs/runbooks/migrations.md).
+# --------------------------------------------------------------------------
+adopt_db="pinkas_adopt53"
+pre_portal=()
+portal_mig=""
+portal_mig_count=0
+for path in "${migrations[@]}"; do
+  if [[ "${path##*/}" == *_portal_database_login.sql ]]; then
+    portal_mig_count=$((portal_mig_count + 1))
+    portal_mig="$path"
+  elif (( portal_mig_count == 0 )); then
+    pre_portal+=(-f "$path")
+  fi
+done
+if (( portal_mig_count != 1 )); then
+  echo "FAIL: expected exactly one *_portal_database_login.sql in $MIGRATION_DIR, found $portal_mig_count." >&2
+  echo "      The adoption checks below need it; if it was renamed, update this script." >&2
+  exit 1
+fi
+portal_mig_name="${portal_mig##*/}"
+
+adopt_reset() {
+  local portal
+  for portal in portal_owner portal_reader; do
+    psql -d "$DB_URL" -q -X \
+      -c "revoke $portal from authenticated" \
+      -c "alter role $portal nologin" \
+      -c "alter role $portal reset role" >/dev/null 2>&1 || true
+  done
+}
+adopt_cleanup() {
+  adopt_reset
+  psql -d "$DB_URL" -q -X -c "drop database if exists $adopt_db" >/dev/null 2>&1 || true
+}
+trap 'adopt_cleanup; cleanup' EXIT
+adopt_cleanup
+psql -d "$DB_URL" -q -X -v ON_ERROR_STOP=1 -c "create database $adopt_db" >/dev/null
+psql -d "$DB_URL" -q -X -v ON_ERROR_STOP=1 -c "\\c $adopt_db" \
+  -f docs/schema.bootstrap.sql "${pre_portal[@]}" >/dev/null
+
+# expect_refusal <label> <expected message> <plant SQL> <undo SQL, scratch db>
+expect_refusal() {
+  local label=$1 expected=$2 plant=$3 undo=$4 out
+  if out=$(psql -d "$DB_URL" -X -v ON_ERROR_STOP=1 -c "\\c $adopt_db" \
+              -c "$plant" -f "$portal_mig" 2>&1); then
+    echo "FAIL: $portal_mig_name adopted a pre-existing $label" >&2
+    exit 1
+  fi
+  if [[ "$out" != *"$expected"* ]]; then
+    printf '%s\n' "$out" | tail -5 >&2
+    echo "FAIL: $portal_mig_name failed, but not with the adoption refusal for a $label" >&2
+    exit 1
+  fi
+  psql -d "$DB_URL" -q -X -v ON_ERROR_STOP=1 -c "\\c $adopt_db" -c "$undo" >/dev/null
+  echo "PASS: $portal_mig_name refuses to adopt a $label"
+}
+for portal in portal_owner portal_reader; do
+  expect_refusal "$portal that has a member" "$portal exists and has members" \
+    "grant $portal to authenticated" "revoke $portal from authenticated"
+  expect_refusal "$portal that can log in" "$portal exists with superuser=f, bypassrls=f, createrole=f, createdb=f, replication=f, login=t" \
+    "alter role $portal login" "alter role $portal nologin"
+  expect_refusal "$portal that holds a column grant" "$portal exists and already owns" \
+    "grant select (phone) on public.bride to $portal" "revoke select (phone) on public.bride from $portal"
+  expect_refusal "$portal with a role setting of its own" "$portal exists with role settings" \
+    "alter role $portal set role = 'none'" "alter role $portal reset role"
+done
+if ! out=$(psql -d "$DB_URL" -X -v ON_ERROR_STOP=1 -c "\\c $adopt_db" -f "$portal_mig" 2>&1); then
+  printf '%s\n' "$out" | tail -5 >&2
+  echo "FAIL: $portal_mig_name refused bare portal roles left by an earlier run on this cluster" >&2
+  exit 1
+fi
+echo "PASS: $portal_mig_name accepts bare portal roles left by an earlier run on this cluster"
+adopt_cleanup
 
 echo "schema suite passed"

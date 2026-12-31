@@ -142,10 +142,37 @@ Per migration:
    ```bash
    PINKAS_LIVE_TEST=staging node scripts/test-live-rls.mjs
    ```
-   The harness deletes everything it seeded **except its `access_log` rows**:
-   since `0005` the service key cannot delete from the audit log, by design.
-   It prints the throwaway tenant ids and the run's `request_id` so those
-   rows can be recognised. Staging holds fake data only.
+   The harness seeds through each throwaway tenant's own JWT and uses the
+   service key only for `auth.admin` (creating and deleting the two users):
+   since `portal_database_login` the service key holds nothing in `public`. It deletes
+   everything it seeded **except its `access_log` rows** — nobody can delete
+   from the audit log, by design. It prints the throwaway tenant ids and the
+   run's `request_id` so those rows can be recognised. Staging holds fake
+   data only.
+
+   `verify-live-schema.sh` step 4 needs two connection strings, exported for
+   one shell session from the operator's keychain and never written to a
+   file: `LIVE_DB_URL` (the migration role, `postgres`; the step runs
+   read-only) and `LIVE_PORTAL_DB_URL` (the `portal_reader` login set up by
+   the infra runbook). Both must have the form
+   `postgresql://<user>:<password>@<host>[:<port>]/<database>[?sslmode=...]`
+   with the password percent-encoded; the script refuses anything else without
+   printing it. Without them the script exits 2 — partially verified.
+
+   Step 4's NOTE lines are for a human to read: they name grants that come from
+   the platform or `PUBLIC`, and every role that is a member of the migration
+   role (the Supabase CLI's `cli_login_*` logins are expected there).
+
+   **Before pushing `portal_database_login`**, run as the migration role (the header of `portal_database_login`
+   explains each):
+   ```sql
+   select rolname from pg_roles where rolname in ('portal_owner', 'portal_reader');  -- expect 0 rows
+   select rolcreaterole from pg_roles where rolname = current_user;                 -- expect t
+   select has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION'); -- expect t
+   ```
+   If the first returns a row — for example a throwaway login left from #56's
+   Supavisor check — drop that role first. `portal_database_login` refuses a pre-existing role
+   that has a login, a member, a grant or settings of its own.
 
    **Before pushing `0006`** (and any migration that creates a role or hands
    an object to one), run as the migration role and confirm one row, `t`:
@@ -188,23 +215,33 @@ of current behaviour is `docs/schema.test.sql`.
 ## Grants: closed by default (decided under #31)
 
 From `0005` on, objects a migration creates in `public` arrive with **no**
-privileges for `anon`, `authenticated` or `PUBLIC`. Every migration grants
-explicitly, next to the `CREATE`, exactly what its access path needs —
-`authenticated` for instructor traffic, `service_role` for the portal path —
-and never grants to `anon`. A function `service_role` must not call needs an
-explicit `revoke execute ... from service_role`: the platform's default grant
-to `service_role` is deliberately kept (reasoning in `0005`'s header). The
-`#31` section of `schema.test.sql` enumerates every object in `public`, so a
-migration that breaks this fails CI.
+privileges for `anon`, `authenticated` or `PUBLIC`; from `portal_database_login`
+([ADR-0010](../adr/0010-portal-database-login.md)) none for `service_role`
+either. Every migration grants explicitly, next to the `CREATE`, exactly what
+its access path needs, and to no one else:
 
-> **Not in force yet: changes once the `portal_database_login` migration (#53)
-> is applied ([ADR-0010](../adr/0010-portal-database-login.md)).**
-> The portal path stops being `service_role`. From then it is `portal_reader`,
-> which gets `EXECUTE` on the `portal_*` functions and nothing else. Every
-> `service_role` grant in `public`, and its default privileges there, are
-> revoked. A migration written after it grants nothing to `service_role`,
-> and nothing to `portal_reader` beyond a new `portal_*` function. Its
-> PR rewrites this paragraph.
+* `authenticated` — instructor traffic.
+* `portal_reader` — the bride portal's database login. It holds `EXECUTE` on
+  the `portal_*` functions and nothing else; a new portal capability is a new
+  `portal_*` function owned by `portal_owner`, never a table or view grant.
+* `portal_owner` — owner of those functions (`NOLOGIN`, `NOBYPASSRLS`); it gets
+  the column grants and the `to portal_owner` policies the functions need.
+* **Never** `anon`, and **never** `service_role`. Nothing deployed uses the
+  service-role key (ADR-0010 §3), and a grant to it is a grant to a
+  `BYPASSRLS` role.
+
+The platform's default privileges would grant `EXECUTE` on every new function
+to `anon`, `authenticated` and `service_role`; `0005` removed those defaults
+for `anon`, `authenticated` and `PUBLIC`, and `portal_database_login` (#53) for `service_role`, so a
+new function is executable by its owner alone until a migration grants it.
+Grant explicitly; a defensive `revoke` next to the grant is welcome but no
+longer load-bearing. Every `SECURITY DEFINER` function sets
+`search_path = pg_catalog, pg_temp` and schema-qualifies its types and
+relations — never `search_path = ''`, which still searches `pg_temp` first
+for type and relation names (security review of #61). The
+`#31` and `#53` sections of `schema.test.sql` enumerate every object in
+`public` for every one of these roles, so a migration that breaks this fails
+CI; `verify-live-schema.sh` step 4 asserts the same on the live project.
 
 ## The platform-object allowlist (decided under #31)
 
@@ -246,6 +283,31 @@ bash scripts/verify-live-schema.sh --filter-diff < captured-diff.sql
 * **Destructive mistake** — Supabase PITR (SDD §16.1, backups). Last resort:
   it restores the whole database, losing writes since the restore point. The
   §16.1 restore drill is what makes this a plan rather than a hope.
+
+## Rotating the `portal_reader` password
+
+Any role can change its own password and its own defaults, so whoever held a
+leaked `PORTAL_DATABASE_URL` may have left settings behind that survive a new
+password (ADR-0010, consequences). Rotate with all of this, as the migration
+role, in one `psql` session. The portal is down between the first and last
+statement.
+
+```sql
+alter role portal_reader nologin;
+select pg_terminate_backend(pid) from pg_stat_activity where usename = 'portal_reader';
+alter role portal_reader reset all;
+alter role portal_reader in database postgres reset all;  -- "reset all" alone does not reach these
+alter role portal_reader connection limit 20;             -- restore what portal_database_login sets
+alter role portal_reader set statement_timeout = '2s';
+\password portal_reader
+alter role portal_reader login;
+```
+
+`\password` prompts, and sends only a hash, so the password reaches neither the
+shell history nor the server log. Then update `PORTAL_DATABASE_URL` where it is
+stored and run `./scripts/verify-live-schema.sh`: step 4 fails if any other
+setting is left on either portal role. If a later migration sets something else
+on `portal_reader`, add it here and to that check.
 
 ## Credentials
 

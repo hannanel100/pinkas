@@ -37,6 +37,8 @@ The #37 review asked whether forgetting the filter could be made impossible rath
   * `portal_owner` gets `INSERT` on `access_log`, with a policy that allows only `actor_kind = 'bride_portal'`. 0001's CHECK already allows that value.
   * The portal route handler therefore does **not** call `logAccess`. ADR-0011's exchange and render rely on the functions' own rows.
 
+  > **Qualified by the #53 security review ([#61](https://github.com/hannanel100/pinkas/pull/61)).** "Complete by construction" overstates it. Over the wire protocol the caller owns the transaction, and each of these returns the rows with no log row: `begin; select … from portal_sessions(…); rollback;`, a savepoint rolled back inside a transaction that then commits, and a `DO` block that catches its own exception. Doing that needs both `PORTAL_DATABASE_URL` and a valid token hash, so it is a narrower gap than the one this ADR closes. The accurate statement is: **portal logging is complete when each call is a plain autocommit `SELECT`, and `lib/data/portal.ts` must never make a portal call inside a transaction, a savepoint or a `DO` block.** The text above is kept as the record of what was decided.
+
 ### 3. The service-role key leaves every deployed environment
 
 * `SUPABASE_SERVICE_ROLE_KEY` is in **no Vercel scope**: not production, not preview, not development. The production key lives in the operator's keychain only. The staging key is used by the staging harness only.
@@ -86,6 +88,8 @@ The #37 review asked whether forgetting the filter could be made impossible rath
 ## Consequences accepted
 
 **A second credential type.** The portal now holds a Postgres connection string, not a Supabase key. It needs its own driver in `portal.ts`, its own rotation (a password change on `portal_reader`, out of band), its own row in the environment matrix, and its own leak response. That is more to operate. It is accepted because the credential it replaces could do everything. The new one can call three functions, and two of those need a token hash to return anything.
+
+**Rotating that credential is more than a password change.** Postgres lets any role change its own password and its own defaults (`alter role portal_reader set …`, also `in database …`), and nothing can revoke that. Defaults set by whoever held a leaked credential survive a new password and apply to every later portal connection. A rotation must therefore also run `alter role portal_reader reset all`, the same `in database postgres` (the first does not reach per-database settings), and then restore what portal_database_login sets: `statement_timeout = '2s'` and `connection limit 20`. It must also end the role's open sessions, which a new password does not. The steps are in [`migrations.md`](../runbooks/migrations.md#rotating-the-portal_reader-password), and `verify-live-schema.sh` step 4 fails on any leftover setting.
 
 **Supavisor may not accept a custom login role.** This is unverified, and it is the reason for the merge gate. If it fails, the portal connects directly to Postgres instead. Supabase's direct connection is IPv6, and Vercel serverless functions cannot open outbound IPv6. **The accepted cost is the paid IPv4 add-on.** That is decided now, so a failed spike does not reopen the design. Latency from `fra1` over a cold wire-protocol connection, compared with PostgREST, is also unmeasured. The portal is not on the §18.1 budget, but it should be measured.
 
