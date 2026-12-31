@@ -113,3 +113,15 @@ test("without a session it shows no data and does not claim all is clear", async
   await expect(page.locator("main section")).toHaveCount(0);
   await expect(page.getByText("הכל בזמן")).toHaveCount(0);
 });
+
+test.describe("before any script has run", () => {
+  test.use({ javaScriptEnabled: false });
+
+  test("the screen is complete and its rows can be opened", async ({ page, context }) => {
+    await signIn(context, "full");
+    await page.goto("/today");
+    await expect(page.locator("main section")).toHaveCount(3);
+    await page.locator("section[aria-labelledby=risk-heading] li").first().click();
+    await expect(page).toHaveURL(/\/brides\/[0-9a-z-]+$/);
+  });
+});

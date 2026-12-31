@@ -1,5 +1,3 @@
-import Link from "next/link";
-
 import { t } from "@/lib/i18n";
 
 import { DayCount } from "./day-count";
@@ -34,11 +32,10 @@ export function RiskRow({ name, assessment, href }: RiskRowProps) {
         <p className="text-sm font-semibold">
           {href ? (
             // Stretched link: the whole row is the tap target on a 375px screen.
-            // No prefetch: Today lists many brides, and one background request
-            // per row is a cost on cellular for cards she mostly will not open.
-            <Link href={href} prefetch={false} className="after:absolute after:inset-0">
+            // A plain anchor, not next/link: see components/README.md.
+            <a href={href} className="after:absolute after:inset-0">
               {name}
-            </Link>
+            </a>
           ) : (
             name
           )}

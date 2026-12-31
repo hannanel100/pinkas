@@ -1,5 +1,3 @@
-import Link from "next/link";
-
 import { Metric, SectionLabel } from "@/components/ui";
 import type { TodaySession } from "@/lib/data/today";
 import { formatClock, t } from "@/lib/i18n";
@@ -50,13 +48,12 @@ function SessionRow({ session }: { readonly session: TodaySession }) {
       </time>
       <div className="min-w-0 grow wrap-anywhere">
         <p className="text-sm font-semibold">
-          <Link
+          <a
             href={`/brides/${session.brideId}`}
-            prefetch={false}
             className="after:absolute after:inset-0"
           >
             {name}
-          </Link>
+          </a>
         </p>
         <p className="text-graphite text-[0.71875rem]">
           {t.today.sessionNumber(session.orderIndex)}

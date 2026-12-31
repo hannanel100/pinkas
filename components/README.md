@@ -6,8 +6,13 @@
 |---|---|
 | `ui/` | neutral primitives bound to the closed token set (§10) — including `<Metric>` (§10.3) |
 | `risk/` | **the only components permitted to emit colour** (§10.2) |
+| `today/` | the Today screen (§12.1): `<TodayScreen data={…}>`, a function of what `getTodayScreen` returns |
 
-All of them are server components. None ships client JS except `next/link` inside `<RiskRow>`.
+All of them are server components. None ships client JS.
+
+The rows on Today are plain `<a>` elements, not `next/link`. Next's own runtime is already 146 KB
+gzipped of the route's 150 KB budget (§18.1) and `next/link` adds 3.6 KB. It would also send one
+prefetch per bride. An anchor works before any script has run.
 
 ## `ui/` — `import { … } from "@/components/ui"`
 

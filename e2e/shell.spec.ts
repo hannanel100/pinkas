@@ -1,12 +1,16 @@
 import { expect, test } from "@playwright/test";
 
+import { signIn } from "./support/session";
+
 /**
  * Scaffold-level checks only: that the RTL document shell and the route-group
  * split are real. The four screen smoke tests of SDD §17.3 and the axe pass of
  * §18.2 are ticketed to `qa` and land with the screens themselves.
  */
 
-test("instructor shell is RTL Hebrew", async ({ page }) => {
+test("instructor shell is RTL Hebrew", async ({ page, context }) => {
+  // Signed in, so this is the server's HTML and not the client-side error page.
+  await signIn(context, "full");
   await page.goto("/today");
   const html = page.locator("html");
   await expect(html).toHaveAttribute("dir", "rtl");

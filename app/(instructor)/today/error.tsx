@@ -21,7 +21,6 @@ export default function TodayError() {
         <p role="alert" className="text-sm font-semibold">
           {t.today.loadFailed}
         </p>
-        {/* eslint-disable-next-line @next/next/no-html-link-for-pages -- a full reload is the point */}
         <a
           href="/today"
           className="border-ink mt-4 inline-flex min-h-11 items-center border px-4 text-sm font-semibold"

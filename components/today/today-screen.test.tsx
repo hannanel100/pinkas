@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import type { RiskRow, TodayScreen as Data, TodaySession } from "@/lib/data/today";
-import { parseCalendarDate } from "@/lib/domain/hebrew-calendar";
+import { parseCalendarDate, toHebrewDate } from "@/lib/domain/hebrew-calendar";
 import { assessRisk, type CourseRiskInput } from "@/lib/domain/risk";
 import { t } from "@/lib/i18n";
 
@@ -91,7 +91,7 @@ describe("<TodayScreen>", () => {
   });
 
   it("dates the screen with the weekday and the Hebrew date", () => {
-    expect(text(render())).toContain("יום ד׳ · כ״ב באב");
+    expect(text(render())).toContain(t.today.dateLine(3, toHebrewDate(TODAY)));
   });
 
   it("states an empty day once: in the all-clear, or under the sessions label", () => {

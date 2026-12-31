@@ -1,5 +1,3 @@
-import Link from "next/link";
-
 import { Metric } from "@/components/ui";
 import type { TodayPayments } from "@/lib/data/today";
 import { formatMoney, t } from "@/lib/i18n";
@@ -32,14 +30,13 @@ export function PaymentsSummary({ payments }: { readonly payments: TodayPayments
           </p>
         ) : null}
       </div>
-      <Link
+      <a
         href="/finances"
-        prefetch={false}
         className="border-wire text-graphite shrink-0 border px-[9px] py-1 text-[0.6875rem] after:absolute after:inset-0"
       >
         {t.today.paymentsDetail}
         <span className="sr-only"> · {t.today.paymentsLabel}</span>
-      </Link>
+      </a>
     </section>
   );
 }
