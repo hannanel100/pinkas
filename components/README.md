@@ -39,6 +39,9 @@ The theme in `app/globals.css` exposes no chromatic token except those three, so
 reaching for an accent colour finds that none exists. `risk/contrast.test.ts` asserts the token set
 stays closed and that each risk token clears WCAG AA (4.5:1) on `screen` at its 11px size (#5).
 
+**Invariant 5**: the bride portal imports `ui/`, so from this repo `ui/` may import only itself,
+`lib/i18n/` and `lib/domain/`. A component needing anything else belongs in another directory.
+
 **Invariant 8**: logical CSS properties only — `ml-*`, `pl-*`, `left-*`, `text-left` and their
 physical siblings are lint errors. A Hebrew string literal under `app/` or `components/` is also a
 lint error: copy lives in `lib/i18n/he.ts` and is read through `t`.
