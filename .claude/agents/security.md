@@ -60,9 +60,9 @@ not a finding.
   function with a `bride_id`, `tenant_id` or free-filter parameter is a critical finding: the hash
   predicate inside the function is the entire row boundary on this path.
 * Portal reads log themselves (`('bride_portal', bride_id)`, in the same statement) — completely
-  only for a caller that commits. Check that `portal.ts` calls each portal function as a plain
-  autocommit `SELECT`, never inside a transaction (a rollback keeps the rows and drops the log
-  row), and does not add a second, application-level `logAccess` for the same read.
+  only when each call is a plain autocommit `SELECT`. Check that `portal.ts` makes every call that
+  way, never inside a transaction, a savepoint or a `DO` block (a rollback of any of them keeps the
+  rows and drops the log row, even if the transaction then commits), and does not add a second, application-level `logAccess` for the same read.
 * Every `SECURITY DEFINER` function sets `search_path = pg_catalog, pg_temp` and qualifies its
   types and relations. `search_path = ''` is a finding: Postgres still searches `pg_temp` first for
   type and relation names, and any role with TEMP (PUBLIC has it) can plant a domain that runs code

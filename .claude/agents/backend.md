@@ -67,11 +67,12 @@ When you touch it:
   predicate lives inside the functions; there is no `bride_id` parameter to get wrong, and expiry,
   revocation and soft delete are enforced by `portal_bride_view` underneath them.
 * The lookups write their own `('bride_portal', bride_id)` access-log row in the same statement.
-  That log is complete **for any caller that commits** — not for every caller: on the wire
-  protocol the caller owns the transaction, and a rollback discards the log row while the rows
-  have already been returned. So: call each portal function as a plain autocommit `SELECT`.
-  **Never wrap a portal call in a transaction** (`begin`/`sql.begin()`), and never one that is
-  rolled back. Do **not** call `logAccess` for these reads.
+  That log is complete **when each call is a plain autocommit `SELECT`** — not for every caller,
+  nor for every caller that commits: on the wire protocol the caller owns the transaction, and a
+  rollback, a savepoint rollback followed by a commit, or a `DO` block catching its own exception
+  returns the rows and discards the log row. So: call each portal function as a plain autocommit
+  `SELECT`. **Never make a portal call inside a transaction** (`begin`/`sql.begin()`), a savepoint
+  or a `DO` block. Do **not** call `logAccess` for these reads.
 * The functions return `portal_session_view`'s seven columns at most. Never join to
   `session_record`, never widen the view; a new portal need is a new `portal_*` function, owned by
   `database`.

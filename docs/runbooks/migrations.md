@@ -154,7 +154,14 @@ Per migration:
    one shell session from the operator's keychain and never written to a
    file: `LIVE_DB_URL` (the migration role, `postgres`; the step runs
    read-only) and `LIVE_PORTAL_DB_URL` (the `portal_reader` login set up by
-   the infra runbook). Without them the script exits 2 — partially verified.
+   the infra runbook). Both must have the form
+   `postgresql://<user>:<password>@<host>[:<port>]/<database>[?sslmode=...]`
+   with the password percent-encoded; the script refuses anything else without
+   printing it. Without them the script exits 2 — partially verified.
+
+   Step 4's NOTE lines are for a human to read: they name grants that come from
+   the platform or `PUBLIC`, and every role that is a member of the migration
+   role (the Supabase CLI's `cli_login_*` logins are expected there).
 
    **Before pushing `0008`**, run as the migration role (the header of `0008`
    explains each):
@@ -163,6 +170,9 @@ Per migration:
    select rolcreaterole from pg_roles where rolname = current_user;                 -- expect t
    select has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION'); -- expect t
    ```
+   If the first returns a row — for example a throwaway login left from #56's
+   Supavisor check — drop that role first. `0008` refuses a pre-existing role
+   that has a login, a member, a grant or settings of its own.
 
    **Before pushing `0006`** (and any migration that creates a role or hands
    an object to one), run as the migration role and confirm one row, `t`:
@@ -273,6 +283,31 @@ bash scripts/verify-live-schema.sh --filter-diff < captured-diff.sql
 * **Destructive mistake** — Supabase PITR (SDD §16.1, backups). Last resort:
   it restores the whole database, losing writes since the restore point. The
   §16.1 restore drill is what makes this a plan rather than a hope.
+
+## Rotating the `portal_reader` password
+
+Any role can change its own password and its own defaults, so whoever held a
+leaked `PORTAL_DATABASE_URL` may have left settings behind that survive a new
+password (ADR-0010, consequences). Rotate with all of this, as the migration
+role, in one `psql` session. The portal is down between the first and last
+statement.
+
+```sql
+alter role portal_reader nologin;
+select pg_terminate_backend(pid) from pg_stat_activity where usename = 'portal_reader';
+alter role portal_reader reset all;
+alter role portal_reader in database postgres reset all;  -- "reset all" alone does not reach these
+alter role portal_reader connection limit 20;             -- restore what 0008 sets
+alter role portal_reader set statement_timeout = '2s';
+\password portal_reader
+alter role portal_reader login;
+```
+
+`\password` prompts, and sends only a hash, so the password reaches neither the
+shell history nor the server log. Then update `PORTAL_DATABASE_URL` where it is
+stored and run `./scripts/verify-live-schema.sh`: step 4 fails if any other
+setting is left on either portal role. If a later migration sets something else
+on `portal_reader`, add it here and to that check.
 
 ## Credentials
 

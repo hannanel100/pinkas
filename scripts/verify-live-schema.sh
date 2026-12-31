@@ -28,8 +28,13 @@
 # Both must point at the SAME project as the link: step 4 checks that each
 # URL names the linked project ref, and — where pg_control_system() is
 # readable by both roles — that both connections report the same database
-# system identifier. The URLs never reach psql's argv with their password:
-# it is split off into PGPASSWORD for that one invocation (see pq below).
+# system identifier. The form is strict, and anything else is refused without
+# being printed:
+#   postgresql://<user>:<password>@<host>[:<port>]/<database>[?sslmode=...]
+# Percent-encode every character of the password that is not a letter, digit
+# or one of - . _ ~ (so `/` is %2F, `#` is %23, `@` is %40). The password
+# never reaches psql's argv: it is split off into PGPASSWORD for that one
+# invocation (see pq below).
 # docs/runbooks/migrations.md
 #
 # Self-test of the step-3 filter, no project or Docker needed:
@@ -234,20 +239,38 @@ if ! command -v psql >/dev/null 2>&1; then
   exit 2
 fi
 
+# Splits a connection URL into URL_BARE (no secret) and URL_PW (still
+# percent-encoded). Returns 1 unless the WHOLE string has the one expected
+# form. A looser parse is how a password reaches argv: an unencoded `/` or `#`
+# ends the authority early, and libpq also takes `?password=` (or a
+# percent-encoded spelling of it), so query keys are an allowlist.
+parse_url() {
+  local LC_ALL=C
+  local re='^(postgres(ql)?://)([A-Za-z0-9._-]+):(([A-Za-z0-9._~-]|%[0-9A-Fa-f][0-9A-Fa-f])+)@(([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]+)?/[A-Za-z0-9_-]+(\?(sslmode|sslrootcert|connect_timeout|application_name)=[A-Za-z0-9._/:-]*(&(sslmode|sslrootcert|connect_timeout|application_name)=[A-Za-z0-9._/:-]*)*)?)$'
+  [[ "$1" =~ $re ]] || return 1
+  URL_BARE="${BASH_REMATCH[1]}${BASH_REMATCH[3]}@${BASH_REMATCH[6]}"
+  URL_PW="${BASH_REMATCH[4]}"
+  [[ "$URL_PW" != *%00* ]]
+}
+for var in LIVE_DB_URL LIVE_PORTAL_DB_URL; do
+  if ! parse_url "${!var}"; then
+    echo "FAIL: $var is not of the form" >&2
+    echo "      postgresql://<user>:<password>@<host>[:<port>]/<database>[?sslmode=...]" >&2
+    echo "      with the password percent-encoded. Its value is not printed; see the" >&2
+    echo "      header of this script." >&2
+    exit 1
+  fi
+done
+
 # Runs psql against a connection URL without putting its password on the
 # command line (argv is world-readable through /proc and `ps`): the password
 # is percent-decoded into PGPASSWORD, set for this one invocation only, and
 # the URL psql sees carries user, host and options but no secret.
 pq() {
-  local url=$1 bare pw=""
+  local URL_BARE URL_PW
+  parse_url "$1" || { echo "FAIL: malformed connection URL" >&2; return 1; }
   shift
-  bare=$url
-  if [[ "$url" =~ ^(postgres(ql)?://)([^:/@?#]*):([^@/?#]*)@(.*)$ ]]; then
-    bare="${BASH_REMATCH[1]}${BASH_REMATCH[3]}@${BASH_REMATCH[5]}"
-    pw="${BASH_REMATCH[4]}"
-    pw=$(printf '%b' "${pw//%/\\x}")
-  fi
-  PGPASSWORD="${pw:-${PGPASSWORD:-}}" psql "$bare" "$@"
+  PGPASSWORD=$(printf '%b' "${URL_PW//%/\\x}") psql "$URL_BARE" "$@"
 }
 
 # 4a. Catalogue, as the migration role, read-only. Every violation is
@@ -262,6 +285,8 @@ declare
   r    record;
   role text;
   me   regrole := current_user::regrole;
+  owner_oid  oid := (select oid from pg_roles where rolname = 'portal_owner');
+  reader_oid oid := (select oid from pg_roles where rolname = 'portal_reader');
   portal_fns regprocedure[] := array[
     'public.portal_resolve_token(bytea,uuid)'::regprocedure,
     'public.portal_sessions(bytea,uuid)'::regprocedure,
@@ -273,6 +298,10 @@ declare
     'session.duration_minutes','session.location','session.status','session.deleted_at',
     'course.id','course.bride_id','course.deleted_at'];
 begin
+  if owner_oid is null or reader_oid is null then
+    raise exception 'portal_owner / portal_reader missing (is 0008 applied?)';
+  end if;
+
   -- the roles
   for r in select * from pg_roles where rolname in ('portal_owner','portal_reader') loop
     if r.rolsuper or r.rolbypassrls or r.rolcreaterole or r.rolcreatedb or r.rolreplication then
@@ -284,8 +313,27 @@ begin
       bad := bad || format('%s is a member of another role', r.rolname);
     end if;
   end loop;
-  if (select count(*) from pg_roles where rolname in ('portal_owner','portal_reader')) <> 2 then
-    bad := bad || 'portal_owner / portal_reader missing (is 0008 applied?)'::text;
+  -- Role settings and limits: exactly what 0008 sets. portal_reader can change
+  -- its own defaults (and password), and those outlive a password rotation, so
+  -- a leftover here means a rotation skipped its reset (docs/runbooks/migrations.md,
+  -- "Rotating the portal_reader password").
+  for r in
+    select s.setrole::regrole::text as rolname, s.setconfig,
+           coalesce((select datname from pg_database where oid = s.setdatabase), 'all databases') as db
+    from pg_db_role_setting s
+    where s.setrole in (owner_oid, reader_oid)
+      and not (s.setrole = reader_oid and s.setdatabase = 0
+               and s.setconfig = array['statement_timeout=2s'])
+  loop
+    bad := bad || format('%s has unexpected role settings (%s): %s', r.rolname, r.db, r.setconfig);
+  end loop;
+  if not exists (select 1 from pg_db_role_setting s
+                 where s.setrole = reader_oid and s.setdatabase = 0
+                   and 'statement_timeout=2s' = any (s.setconfig)) then
+    bad := bad || 'portal_reader has lost its 2s statement_timeout'::text;
+  end if;
+  if (select rolconnlimit from pg_roles where oid = reader_oid) <> 20 then
+    bad := bad || 'portal_reader does not have connection limit 20'::text;
   end if;
 
   -- service_role and portal_reader: no relation privilege in public; and
@@ -293,7 +341,14 @@ begin
   foreach role in array array['service_role','portal_reader','portal_owner'] loop
     for r in
       select c.oid::regclass as obj, c.relname, c.relkind, n.nspname,
-             c.relowner::regrole::text as owner
+             c.relowner::regrole::text as owner,
+             c.relowner <> role::regrole
+               and not exists (select 1 from aclexplode(c.relacl) a where a.grantee = role::regrole)
+               and not exists (select 1 from pg_attribute t, aclexplode(t.attacl) a
+                               where t.attrelid = c.oid and a.grantee = role::regrole)
+               and exists (select 1 from pg_depend d
+                           where d.classid = 'pg_class'::regclass and d.objid = c.oid
+                             and d.deptype = 'e') as extension_public
       from pg_class c join pg_namespace n on n.oid = c.relnamespace
       where c.relkind in ('r','p','v','m','f','S')
         and n.nspname not in ('pg_catalog','information_schema')
@@ -306,46 +361,90 @@ begin
         end if;
         continue;
       end if;
-      if role = 'portal_owner' and r.nspname = 'public' then
-        -- exactly the portal's needs (0008)
-        if r.relname in ('portal_bride_view','portal_session_view') then
-          if has_table_privilege(role, r.obj, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') then
-            bad := bad || format('portal_owner holds more than SELECT on %s', r.obj);
-          end if;
-          continue;
-        elsif r.relname = 'access_log' then
-          if has_table_privilege(role, r.obj, 'SELECT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') then
-            bad := bad || 'portal_owner holds more than INSERT on access_log'::text;
-          end if;
-          continue;
-        elsif r.relname = 'portal_rate_limit' then
-          if has_table_privilege(role, r.obj, 'DELETE,TRUNCATE,REFERENCES,TRIGGER') then
-            bad := bad || 'portal_owner holds more than SELECT/INSERT/UPDATE on portal_rate_limit'::text;
-          end if;
-          continue;
-        elsif r.relname in ('bride','session','course') then
-          if has_table_privilege(role, r.obj, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') then
-            bad := bad || format('portal_owner holds a table-level privilege on %s', r.obj);
-          end if;
-          continue;  -- columns checked below
-        end if;
-      end if;
+      -- portal_owner in public is compared exactly, column by column, below
+      if role = 'portal_owner' and r.nspname = 'public' then continue; end if;
       if has_table_privilege(role, r.obj, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
          or has_any_column_privilege(role, r.obj, 'SELECT,INSERT,UPDATE,REFERENCES') then
-        bad := bad || format('%s holds a privilege on %s (owner %s)', role, r.obj, r.owner);
+        if r.nspname <> 'public' and r.extension_public then
+          -- e.g. extensions.pg_stat_statements, readable by PUBLIC on every
+          -- project: the extension's own grant, like the PUBLIC ones below
+          raise notice 'NOTE: % reaches extension relation % via PUBLIC', role, r.obj;
+        else
+          bad := bad || format('%s holds a privilege on %s (owner %s)', role, r.obj, r.owner);
+        end if;
       end if;
     end loop;
   end loop;
 
+  -- portal_owner in public: every column of every relation, every column
+  -- privilege, compared with exactly what 0008 grants. Effective privileges, so
+  -- a table-level grant, a column grant, PUBLIC and ownership all count.
   for r in
-    select c.relname || '.' || a.attname as col
-    from pg_attribute a join pg_class c on c.oid = a.attrelid
-    where c.oid in ('public.bride'::regclass,'public.session'::regclass,'public.course'::regclass)
-      and a.attnum > 0 and not a.attisdropped
-      and has_column_privilege('portal_owner', a.attrelid, a.attnum, 'SELECT')
+    select x.relname, x.priv, x.has, string_agg(x.attname, ', ' order by x.attnum) as cols
+    from (
+      select c.relname, a.attname, a.attnum, p.priv,
+             has_column_privilege(owner_oid, c.oid, a.attnum, p.priv) as has,
+             case
+               when c.relname in ('portal_bride_view','portal_session_view') then p.priv = 'SELECT'
+               when c.relname = 'access_log'        then p.priv = 'INSERT'
+               when c.relname = 'portal_rate_limit' then p.priv in ('SELECT','INSERT','UPDATE')
+               else p.priv = 'SELECT' and c.relname || '.' || a.attname = any (ok_cols)
+             end as want
+      from pg_class c
+      join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+      cross join (values ('SELECT'),('INSERT'),('UPDATE'),('REFERENCES')) p(priv)
+      where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p','v','m','f')
+    ) x
+    where x.has <> x.want
+    group by x.relname, x.priv, x.has
   loop
-    if not (r.col = any (ok_cols)) then
-      bad := bad || format('portal_owner can SELECT %s', r.col);
+    bad := bad || format('portal_owner %s %s on %s (%s)',
+                         case when r.has then 'holds unexpected' else 'lacks' end,
+                         r.priv, r.relname, r.cols);
+  end loop;
+  -- ... and what is not a column privilege: DELETE, TRUNCATE, TRIGGER, and
+  -- MAINTAIN on Postgres 17 (read from the ACL; 16 has no such name to ask for).
+  for r in
+    select c.oid::regclass as obj, a.privilege_type, a.is_grantable,
+           case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end as grantee
+    from pg_class c, aclexplode(c.relacl) a
+    where c.relnamespace = 'public'::regnamespace
+      and a.grantee in (0, owner_oid, reader_oid, 'service_role'::regrole)
+      and (a.is_grantable or a.privilege_type not in ('SELECT','INSERT','UPDATE','REFERENCES','USAGE'))
+  loop
+    bad := bad || format('%s holds %s%s on %s', r.grantee, r.privilege_type,
+                         case when r.is_grantable then ' WITH GRANT OPTION' else '' end, r.obj);
+  end loop;
+  for r in
+    select a.attrelid::regclass as obj, a.attname, x.privilege_type, x.grantee::regrole::text as grantee
+    from pg_attribute a, aclexplode(a.attacl) x
+    where x.grantee in (owner_oid, reader_oid) and x.is_grantable
+  loop
+    bad := bad || format('%s holds %s WITH GRANT OPTION on %s.%s', r.grantee, r.privilege_type, r.obj, r.attname);
+  end loop;
+
+  -- the portal views: security_invoker, and granted to portal_owner (SELECT)
+  -- and nobody else, at table or column level
+  for r in
+    select c.oid::regclass as obj, c.reloptions,
+           (select string_agg(distinct
+                     case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end
+                     || ':' || a.privilege_type, ', ')
+            from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+            where a.grantee <> c.relowner) as grants,
+           (select string_agg(distinct
+                     case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end
+                     || ':' || a.privilege_type || '(' || t.attname || ')', ', ')
+            from pg_attribute t, aclexplode(t.attacl) a where t.attrelid = c.oid) as col_grants
+    from pg_class c
+    where c.oid in ('public.portal_bride_view'::regclass, 'public.portal_session_view'::regclass)
+  loop
+    if r.grants is distinct from 'portal_owner:SELECT' or r.col_grants is not null then
+      bad := bad || format('%s is granted to [%s], expected portal_owner:SELECT only', r.obj,
+                           concat_ws(', ', r.grants, r.col_grants));
+    end if;
+    if not coalesce(r.reloptions && array['security_invoker=on','security_invoker=true'], false) then
+      bad := bad || format('%s is not security_invoker', r.obj);
     end if;
   end loop;
 
@@ -369,19 +468,58 @@ begin
       end if;
     end if;
   end loop;
+  -- the three functions: owner, definer rights, search_path and the exact
+  -- list of who may execute them. `search_path = ''` is the regression that
+  -- matters most: pg_temp is then searched first for type names, and
+  -- portal_reader's temp code runs as portal_owner (security review of #61).
   for r in
-    select p.oid::regprocedure as fn, p.proowner::regrole::text as owner
+    select p.oid::regprocedure as fn, p.proowner::regrole::text as owner, p.prosecdef, p.proconfig,
+           (select string_agg(case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end
+                              || case when a.is_grantable then ' WITH GRANT OPTION' else '' end,
+                              ', ' order by a.grantee)
+            from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+            where a.grantee <> p.proowner) as grantees
     from pg_proc p
     where p.oid = any (portal_fns)
   loop
     if r.owner <> 'portal_owner' then
       bad := bad || format('%s is owned by %s, expected portal_owner', r.fn, r.owner);
     end if;
+    if not r.prosecdef then
+      bad := bad || format('%s is not SECURITY DEFINER', r.fn);
+    end if;
+    if r.proconfig is distinct from array['search_path=pg_catalog, pg_temp'] then
+      bad := bad || format('%s has settings %s, expected exactly search_path=pg_catalog, pg_temp',
+                           r.fn, coalesce(r.proconfig::text, '(none)'));
+    end if;
+    if r.grantees is distinct from 'portal_reader' then
+      bad := bad || format('%s is executable by [%s], expected portal_reader only', r.fn, r.grantees);
+    end if;
+  end loop;
+  for r in
+    select string_agg(case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end, ', ') as grantees
+    from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+    where p.oid = 'public.portal_rate_limit_prune()'::regprocedure and a.grantee <> p.proowner
+    having count(*) > 0
+  loop
+    bad := bad || format('portal_rate_limit_prune() is executable by [%s], expected its owner only', r.grantees);
+  end loop;
+
+  -- the portal roles own those three functions and nothing else here
+  for r in
+    select d.refobjid::regrole::text as owner, pg_describe_object(d.classid, d.objid, d.objsubid) as obj
+    from pg_shdepend d
+    where d.refclassid = 'pg_authid'::regclass and d.refobjid in (owner_oid, reader_oid)
+      and d.deptype = 'o'
+      and d.dbid in (0, (select oid from pg_database where datname = current_database()))
+      and not (d.classid = 'pg_proc'::regclass and d.objid = any (portal_fns::oid[]))
+  loop
+    bad := bad || format('%s owns %s', r.owner, r.obj);
   end loop;
 
   -- default privileges of the migration role in public
   for r in
-    select d.defaclobjtype, a.grantee::regrole::text as grantee, d.defaclrole::regrole::text as definer
+    select distinct d.defaclobjtype, a.grantee::regrole::text as grantee, d.defaclrole::regrole::text as definer
     from pg_default_acl d, aclexplode(d.defaclacl) a
     where d.defaclnamespace = 'public'::regnamespace
       and a.grantee in ('service_role'::regrole, 'portal_reader'::regrole,
@@ -395,15 +533,38 @@ begin
     end if;
   end loop;
 
-  -- membership: nobody but the migration role (or a superuser) may act as a
-  -- portal role, directly or through another role (security review of #61)
+  -- Membership: nobody but the migration role (or a superuser) may act as a
+  -- portal role, directly or through another role (security review of #61).
+  -- The walk goes up from each portal role and stops at the migration role:
+  -- whoever is a member of THAT (the Supabase CLI's cli_login_* logins are)
+  -- can already do everything it can, so membership in a portal role adds
+  -- nothing. A role that also has any path of its own is still found.
   for r in
-    select g.rolname, t.portal
-    from pg_roles g, (values ('portal_owner'), ('portal_reader')) t(portal)
-    where pg_has_role(g.oid, t.portal::regrole, 'MEMBER')
-      and g.rolname <> t.portal and g.oid <> me and not g.rolsuper
+    with recursive reach(portal, member) as (
+      select m.roleid, m.member from pg_auth_members m
+      where m.roleid in (owner_oid, reader_oid)
+      union
+      select h.portal, m.member from reach h
+      join pg_auth_members m on m.roleid = h.member
+      where h.member <> me
+    )
+    select g.rolname, h.portal::regrole::text as portal
+    from reach h join pg_roles g on g.oid = h.member
+    where g.oid <> me and not g.rolsuper
   loop
     bad := bad || format('%s is a member of %s', r.rolname, r.portal);
+  end loop;
+  -- The roles skipped above are named, not hidden; one that API traffic can
+  -- become must never be among them.
+  for r in
+    select g.rolname from pg_roles g
+    where pg_has_role(g.oid, me, 'MEMBER') and g.oid <> me and not g.rolsuper
+  loop
+    if r.rolname in ('anon','authenticated','service_role','authenticator') then
+      bad := bad || format('%s is a member of the migration role %s', r.rolname, me);
+    else
+      raise notice 'NOTE: % is a member of the migration role %, and so holds all of its rights', r.rolname, me;
+    end if;
   end loop;
 
   -- every other schema: what the portal roles can reach outside public.
@@ -436,14 +597,14 @@ begin
     end loop;
 
     -- the database itself: TEMP comes through PUBLIC on every Postgres
-    -- database; the portal functions are immune to it (search_path pinned,
-    -- names qualified), so it is reported, not failed. A direct grant fails.
+    -- database; the functions' pinned search_path, checked above, is what
+    -- makes it harmless, so it is reported, not failed. A direct grant fails.
     if exists (select 1 from pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
                where d.datname = current_database() and a.grantee = role::regrole) then
       bad := bad || format('%s holds a direct grant on the database', role);
     end if;
     if has_database_privilege(role, current_database(), 'TEMP') then
-      raise notice 'NOTE: % holds TEMP on the database (via PUBLIC; neutralised by the functions'' search_path)', role;
+      raise notice 'NOTE: % holds TEMP on the database (via PUBLIC; harmless only while the search_path check on the portal functions passes)', role;
     end if;
   end loop;
 
@@ -458,7 +619,7 @@ begin
     bad := bad || 'global default privileges of the migration role give PUBLIC EXECUTE on new functions (0005 removed it)'::text;
   end if;
   for r in
-    select d.defaclobjtype, d.defaclrole::regrole::text as definer,
+    select distinct d.defaclobjtype, d.defaclrole::regrole::text as definer,
            case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end as grantee
     from pg_default_acl d, aclexplode(d.defaclacl) a
     where d.defaclnamespace = 0

@@ -63,13 +63,24 @@
 --        no table, and nobody but the migration role (which hands the
 --        functions over to it) or a superuser is a member of it: a member
 --        of portal_owner reaches every live bride's portal columns through
---        the `to portal_owner` policies below. A pre-existing portal_owner
---        or portal_reader with any other member is refused, not adopted
---        (security review of #61). RLS therefore applies to it like to any other role, and
+--        the `to portal_owner` policies below. RLS therefore applies to it like to any other role, and
 --        it reaches rows only through the policies below, written
 --        `to portal_owner` so they mean nothing for anyone else.
 --      * Column grants: exactly what the two portal views read, plus the
 --        rate-limit counter, plus INSERT on access_log.
+--
+--    A PRE-EXISTING portal_owner or portal_reader is adopted only if it is
+--    as bare as one this file would have created: NOLOGIN, no elevated
+--    attribute, member of nothing, no member but the migration role or a
+--    superuser, no owned object, grant or policy in this database or on a
+--    shared object, and no role setting but the timeout set here. Anything
+--    else is refused (security reviews of #61): a login or a grant that was
+--    there first would survive this migration unreviewed. A flat "refuse if
+--    it exists" would be simpler, but roles are cluster-wide and outlive the
+--    database: test-schema.sh applies the migrations more than once per
+--    cluster, and a role with grants in another database cannot be dropped.
+--    On a live project the expected state is still that neither exists
+--    (pre-check 1 below).
 --
 -- 3. The functions. SECURITY DEFINER, `set search_path = pg_catalog, pg_temp`,
 --    every relation, type and function name schema-qualified.
@@ -110,14 +121,17 @@
 --        resolved one writes exactly one row whether or not she has
 --        sessions. The actor is a constant here, never a parameter. The
 --        portal route therefore does NOT call logAccess (ADR-0010 §2).
---      * The log is complete for any caller that COMMITS — not "by
---        construction" for every caller. Over the wire protocol the caller
---        owns the transaction: `begin; select … portal_sessions(…); rollback;`
---        returns the rows and discards the log row (security review of #61).
---        That needs both PORTAL_DATABASE_URL and a valid token hash. The rule
---        for lib/data/portal.ts: call each function as a plain autocommit
---        SELECT; never wrap a portal call in a transaction, and never one
---        that is rolled back.
+--      * The log is complete when each call is a plain autocommit SELECT:
+--        one call, its own statement, run to completion, no surrounding
+--        transaction. It is NOT complete for every caller, nor for every
+--        caller that commits. Over the wire protocol the caller owns the
+--        transaction, and each of these returns the rows with no log row
+--        (security reviews of #61): begin … rollback; a savepoint rolled
+--        back inside a transaction that then commits; a DO block that
+--        catches its own exception. That needs both PORTAL_DATABASE_URL and
+--        a valid token hash. The rule for lib/data/portal.ts: call each
+--        function as a plain autocommit SELECT; never inside a transaction,
+--        a savepoint or a DO block.
 --
 --    portal_rate_limit_hit(bytea, bytea, integer)
 --      * Interface unchanged from 0007. Becomes SECURITY DEFINER owned by
@@ -173,10 +187,10 @@
 -- return what is stated, or stop and take it back to `database`):
 --
 --   -- 1. Neither role exists yet (roles are cluster-wide). Expect 0 rows.
---   --    If one exists, the migration will refuse it unless it is
---   --    NOBYPASSRLS/NOSUPERUSER (portal_owner also NOLOGIN), member of
---   --    nothing, has no member but the migration role or a superuser, and
---   --    the migration role holds ADMIN on it. To see who is a member:
+--   --    If one exists, find out who made it and drop it; the migration
+--   --    refuses it unless it is as bare as a new one (THE SHAPE, 2), and
+--   --    fails unless the migration role holds ADMIN on it. A throwaway
+--   --    login used for #56's Supavisor check counts. To see who is a member:
 --   --      select roleid::regrole, member::regrole from pg_auth_members
 --   --       where roleid in (select oid from pg_roles
 --   --                        where rolname in ('portal_owner','portal_reader'));
@@ -216,7 +230,7 @@ begin
       -- NOBYPASSRLS / NOLOGIN are defaults; stated so the intent is greppable.
       execute format('create role %I nologin nobypassrls noinherit', nm);
     elsif r.rolsuper or r.rolbypassrls or r.rolcreaterole or r.rolcreatedb or r.rolreplication
-          or (nm = 'portal_owner' and r.rolcanlogin) then
+          or r.rolcanlogin then
       raise exception
         '% exists with superuser=%, bypassrls=%, createrole=%, createdb=%, replication=%, login=% — refusing to adopt it',
         nm, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolcanlogin;
@@ -234,6 +248,21 @@ begin
       raise exception '% exists and has members (%) — refusing to adopt it',
         nm, (select string_agg(m.member::regrole::text, ', ')
              from pg_auth_members m where m.roleid = r.oid);
+    elsif exists (select 1 from pg_shdepend d
+                  where d.refclassid = 'pg_authid'::regclass and d.refobjid = r.oid
+                    and d.classid <> 'pg_auth_members'::regclass  -- judged above
+                    and d.dbid in (0, (select oid from pg_database
+                                       where datname = current_database()))) then
+      -- pg_shdepend records every owned object, ACL entry (column grants and
+      -- default privileges included) and policy that names the role. Other
+      -- databases on the cluster are not looked at: a grant there reaches
+      -- nothing here.
+      raise exception '% exists and already owns, or is named in a grant or policy on, an object — refusing to adopt it', nm;
+    elsif exists (select 1 from pg_db_role_setting s
+                  where s.setrole = r.oid
+                    and not (nm = 'portal_reader' and s.setdatabase = 0
+                             and s.setconfig = array['statement_timeout=2s'])) then
+      raise exception '% exists with role settings of its own — refusing to adopt it', nm;
     end if;
   end loop;
 end $$;

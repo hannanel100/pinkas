@@ -26,10 +26,11 @@ a testing concern end to end. Everything downstream of a green build is yours.
 **Invariant 5 is enforced inside the database, tripwired inside the codebase — and by nobody in a
 settings panel.** From migration 0008 the database enforces that `portal_reader` can call three
 functions and nothing else, and that `service_role` holds nothing in `public` (ADR-0010) — that is
-the real control. From #60, lint adds a lexical tripwire: `PORTAL_DATABASE_URL` read outside
-`lib/data/portal.ts`, or `SUPABASE_SERVICE_ROLE_KEY` named under `app/`, `lib/` or `components/`,
-is an error. A tripwire catches the obvious mistake; it proves nothing about a key that arrives by
-another name. And nothing at all checks what is typed into a hosting provider's environment panel,
+the real control. From #60, lint adds a lexical tripwire under `app/`, `lib/` and `components/`
+only: there, naming `PORTAL_DATABASE_URL` anywhere but `lib/data/portal.ts`, or
+`SUPABASE_SERVICE_ROLE_KEY` anywhere at all, is an error. `scripts/`, root config files and
+everything else are not covered. A tripwire catches the obvious mistake; it proves nothing about a
+key that arrives by another name. And nothing at all checks what is typed into a hosting provider's environment panel,
 where a credential is a string in a text field next to a checkbox that decides who can reach the
 deployment carrying it.
 
@@ -42,7 +43,8 @@ So the environment is where the isolation design is weakest, and the specific tr
   it into Vercel is a release blocker, and goes to `security` before anything else.
 * **`PORTAL_DATABASE_URL` is the portal's only credential** — the `portal_reader` login through
   Supavisor. Its password is set out of band, never in a migration; it has its own row in the
-  environment matrix, its own rotation (a password change on the role) and its own leak response.
+  environment matrix, its own rotation (a password change **and** a reset of the
+  role's own settings — `docs/runbooks/migrations.md`, "Rotating the `portal_reader` password") and its own leak response.
 * **A Vercel preview deployment is publicly reachable by default.** An unguessable URL is not
   access control, and preview URLs get pasted into pull requests. Any credential set at project
   scope reaches every preview build. Under PRD §10.1 that is not a misconfiguration to fix in the
