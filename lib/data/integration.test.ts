@@ -6,7 +6,23 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { postgrestClient, signJwt } from "@/lib/supabase/testing/postgrest-client";
 
 import { createBride, getBrideCard, listBrides } from "./brides";
-import { confirmSchedule, createCourse, recomputeSchedule } from "./courses";
+import {
+  completeCourse,
+  confirmSchedule,
+  createCourse,
+  recomputeSchedule,
+  reopenCourse,
+} from "./courses";
+import {
+  addTopic,
+  archiveCurriculum,
+  createCurriculum,
+  duplicateCurriculum,
+  getCurriculum,
+  listCurricula,
+  reorderTopics,
+  updateTopic,
+} from "./curricula";
 import { bootstrapInstructor } from "./instructor";
 import { getCoursePayments, getFinances, recordPayment } from "./payments";
 import { readSessionRecords, upsertSessionRecord } from "./records";
@@ -265,6 +281,9 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     await expect(
       confirmSchedule({ courseId: courseA, slots: [{ orderIndex: 3, date: daysFromNow(41) as never }], time: "09:00" }),
     ).resolves.toStrictEqual({ ok: false });
+    await expect(completeCourse(courseA, { acknowledgedOutstanding: 1000 })).resolves.toStrictEqual({ ok: false });
+    await expect(reopenCourse(courseA)).resolves.toStrictEqual({ ok: false });
+    expect(sql(`select c.status || ' ' || b.status from course c join bride b on b.id = c.bride_id where c.id = '${courseA}'`)).toBe("active lead");
     const curB = sql(`select id from curriculum where tenant_id = '${B}'`);
     await expect(createCourse({ brideId: brideA, curriculumId: curB })).resolves.toEqual({ ok: false, invalid: ["brideId"] });
     const paymentsBefore = sql("select count(*) from payment");
@@ -290,6 +309,150 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     expect(sql(`select status || ' ' || coalesce(to_char(scheduled_at, 'YYYY'), '-') from session where id = '${sessions[2]!.id}'`)).toMatch(/^planned 20\d\d$/);
     expect(sql(`select count(*) from session_record where tenant_id = '${B}'`)).toBe("0");
     expect(sql(`select count(*) from access_log where tenant_id = '${B}'`)).toBe("0");
+  });
+
+  it("curricula: adds, edits and reorders topics; a genuine duplicate still fails at commit (#11)", async () => {
+    as(A);
+    const created = await createCurriculum({ name: "מסלול חדש", defaultPrice: "1800.50" });
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    // in parallel: the row lock hands each its own position
+    const added = await Promise.all(["א", "ב", "ג", "ד"].map((title) => addTopic({ curriculumId: id, title })));
+    expect(added.every((r) => r.ok)).toBe(true);
+    const before = (await getCurriculum(id))!;
+    expect(before).toMatchObject({ defaultPrice: "1800.50", defaultSessionCount: 8, isArchived: false });
+    expect(before.topics.map((t) => t.orderIndex)).toEqual([1, 2, 3, 4]);
+
+    // every position changes hands, so the UPDATE collides with itself midway
+    const reversed = before.topics.map((t) => t.id).reverse();
+    await expect(reorderTopics({ curriculumId: id, topicIds: reversed })).resolves.toEqual({ ok: true, value: { id } });
+    const after = (await getCurriculum(id))!;
+    expect(after.topics.map((t) => [t.id, t.orderIndex])).toEqual(reversed.map((t, i) => [t, i + 1]));
+
+    // a stale list is refused, and a duplicate written past the RPC fails
+    await expect(reorderTopics({ curriculumId: id, topicIds: reversed.slice(1) })).resolves.toStrictEqual({ ok: false });
+    await expect(
+      reorderTopics({ curriculumId: id, topicIds: [reversed[0]!, reversed[0]!, reversed[1]!, reversed[2]!] }),
+    ).resolves.toStrictEqual({ ok: false });
+    const direct = await postgrestClient(URL_!, SECRET!, state.claims)
+      .from("curriculum_topic").update({ order_index: 1 }).eq("id", reversed[1]!);
+    expect(direct.error?.code).toBe("23505");
+
+    await expect(
+      updateTopic({ topicId: reversed[0]!, title: "ערוך", description: "פירוט", estimatedMinutes: 45 }),
+    ).resolves.toMatchObject({ ok: true });
+    expect((await getCurriculum(id))!.topics[0]).toEqual({
+      id: reversed[0], orderIndex: 1, title: "ערוך", description: "פירוט", estimatedMinutes: 45,
+    });
+  });
+
+  it("curricula: a duplicate is independent both ways, and archiving keeps course provenance (#11)", async () => {
+    as(A);
+    const source = sql(`select curriculum_id from course where id = '${courseA}'`);
+    const bytes = (id: string) =>
+      sql(`select c::text from curriculum c where id = '${id}' union all (select t::text from curriculum_topic t where curriculum_id = '${id}' order by id)`);
+    const courseBefore = sql(`select c::text from course c where id = '${courseA}'`);
+
+    const original = bytes(source);
+    const made = await duplicateCurriculum({ curriculumId: source, name: "עותק" });
+    if (!made.ok) throw new Error("duplicate failed");
+    const copy = made.value.id;
+    const copied = (await getCurriculum(copy))!;
+    expect(copied.topics.map((t) => t.title)).toEqual(["א", "ב", "ג"]);
+    await updateTopic({ topicId: copied.topics[0]!.id, title: "שונה", description: null, estimatedMinutes: null });
+    await addTopic({ curriculumId: copy, title: "נוסף" });
+    await reorderTopics({ curriculumId: copy, topicIds: (await getCurriculum(copy))!.topics.map((t) => t.id).reverse() });
+    expect(bytes(source)).toBe(original);
+
+    const copyBytes = bytes(copy);
+    const src = (await getCurriculum(source))!;
+    await updateTopic({ topicId: src.topics[0]!.id, title: "מקור שונה", description: null, estimatedMinutes: 10 });
+    await reorderTopics({ curriculumId: source, topicIds: src.topics.map((t) => t.id).reverse() });
+    await expect(archiveCurriculum(source)).resolves.toEqual({ ok: true, value: { id: source } });
+    expect(bytes(copy)).toBe(copyBytes);
+
+    expect(sql(`select c::text from course c where id = '${courseA}'`)).toBe(courseBefore);
+    await expect(getCurriculum(source)).resolves.toMatchObject({ isArchived: true, name: "מסלול" });
+    expect((await listCurricula()).map((c) => c.id)).not.toContain(source);
+    expect((await listCurricula({ includeArchived: true })).find((c) => c.id === source)).toMatchObject({
+      isArchived: true, topicCount: 3,
+    });
+  });
+
+  it("curricula: another tenant's are unreachable (#11)", async () => {
+    const source = sql(`select curriculum_id from course where id = '${courseA}'`);
+    const topics = sql(`select string_agg(id::text, ',' order by order_index) from curriculum_topic where curriculum_id = '${source}'`).split(",");
+    const all = `select md5(string_agg(t::text, '|' order by id)) from (select id, c::text t from curriculum c where tenant_id = '${A}' union all select id, k::text from curriculum_topic k where tenant_id = '${A}') t`;
+    const before = sql(all);
+    as(B);
+    await expect(getCurriculum(source)).resolves.toBeNull();
+    expect((await listCurricula({ includeArchived: true })).map((c) => c.id)).not.toContain(source);
+    await expect(addTopic({ curriculumId: source, title: "x" })).resolves.toStrictEqual({ ok: false });
+    await expect(updateTopic({ topicId: topics[0]!, title: "x", description: null, estimatedMinutes: null })).resolves.toStrictEqual({ ok: false });
+    await expect(reorderTopics({ curriculumId: source, topicIds: topics })).resolves.toStrictEqual({ ok: false });
+    await expect(duplicateCurriculum({ curriculumId: source, name: "x" })).resolves.toStrictEqual({ ok: false });
+    await expect(archiveCurriculum(source)).resolves.toStrictEqual({ ok: false });
+    // past lib/data/, straight at the table with her own tenant_id
+    const squat = await postgrestClient(URL_!, SECRET!, state.claims)
+      .from("curriculum_topic").insert({ tenant_id: B, curriculum_id: source, order_index: 99, title: "x" });
+    expect(squat.error?.code).toBe("23503");
+    expect(sql(all)).toBe(before);
+    expect(sql(`select count(*) from access_log where tenant_id = '${B}'`)).toBe("0");
+  });
+
+  it("completes a course only once the outstanding sessions are acknowledged, archives the bride, and reopens", async () => {
+    // Her own tenant: the tests above leave tenant A's bride with several open courses.
+    const C = randomUUID();
+    as(C);
+    await bootstrapInstructor({ fullName: "מדריכה", phone: "050-333-3333", templates, curriculum });
+    const curId = sql(`select id from curriculum where tenant_id = '${C}'`);
+    const bride = await createBride({ firstName: "רות", weddingDate: WEDDING as never });
+    if (!bride.ok) throw new Error("fixture bride");
+    const brideC = bride.value.id;
+    const course = await createCourse({ brideId: brideC, curriculumId: curId });
+    if (!course.ok) throw new Error("fixture course");
+    const courseC = course.value.id;
+    const confirmed = await confirmSchedule({
+      courseId: courseC,
+      slots: [1, 2, 3].map((n) => ({ orderIndex: n, date: daysFromNow(42 + n) as never })),
+      time: "18:00",
+    });
+    if (!confirmed.ok) throw new Error("fixture sessions");
+    await markDone(confirmed.value.sessionIds[0]!);
+
+    const statuses = () =>
+      sql(`select c.status || ' ' || b.status || ' ' || (c.completed_at is not null) from course c join bride b on b.id = c.bride_id where c.id = '${courseC}'`);
+    const sessionRows = () => sql(`select md5(string_agg(s::text, '|' order by id)) from session s where course_id = '${courseC}'`);
+    const logged = () =>
+      Number(sql(`select count(*) from access_log where tenant_id = '${C}' and bride_id = '${brideC}' and resource = 'course' and action = 'update'`));
+    const listed = async (status: "active" | "completed") => (await listBrides({ statuses: [status] })).map((b) => b.id);
+    const before = sessionRows();
+
+    // one of three is done
+    await expect(completeCourse(courseC)).resolves.toStrictEqual({ ok: false, outstandingSessions: 2 });
+    await expect(completeCourse(courseC, { acknowledgedOutstanding: 1 })).resolves.toStrictEqual({ ok: false, outstandingSessions: 2 });
+    expect(statuses()).toBe("active lead false");
+
+    const n = logged();
+    await expect(completeCourse(courseC, { acknowledgedOutstanding: 2 })).resolves.toEqual({
+      ok: true,
+      value: { courseId: courseC, brideArchived: true, outstandingSessions: 2 },
+    });
+    expect(statuses()).toBe("completed completed true");
+    expect(logged()).toBe(n + 1);
+    expect(sessionRows()).toBe(before);
+
+    await expect(listed("active")).resolves.toEqual([]);
+    await expect(listed("completed")).resolves.toEqual([brideC]);
+    await expect(getTodayScreen()).resolves.toMatchObject({ risk: [], onTrackCount: 0, sessionsToday: [] });
+
+    await expect(reopenCourse(courseC)).resolves.toEqual({ ok: true, value: { courseId: courseC } });
+    expect(statuses()).toBe("active active false");
+    expect(logged()).toBe(n + 2);
+    await expect(listed("active")).resolves.toEqual([brideC]);
+    await expect(listed("completed")).resolves.toEqual([]);
+    const screen = await getTodayScreen();
+    expect(screen.risk.length + screen.onTrackCount).toBe(1);
   });
 
   it("the access log holds identifiers only, attributed to the tenant", async () => {

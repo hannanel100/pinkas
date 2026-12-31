@@ -1,7 +1,9 @@
 # ADR-0010 — The portal gets its own database login; the service-role key leaves every deployed environment
 
-**Status:** Accepted · October 2026 — settled in the #53 design challenge (2026-10-04, [verdict](https://github.com/hannanel100/pinkas/issues/53#issuecomment-5978335606)); to be implemented by migrations 0008 and 0009 and an `infra` sub-ticket. **Nothing below is true of the deployment until 0008 lands**, and the support half not until 0009.
+**Status:** Accepted · October 2026 — settled in the #53 design challenge (2026-10-04, [verdict](https://github.com/hannanel100/pinkas/issues/53#issuecomment-5978335606)); to be implemented by the `portal_database_login` migration (#53), #53's access-log migration and an `infra` sub-ticket (#56). **Nothing below is true of the deployment until the `portal_database_login` migration is applied**, and the support half not until the access-log migration is.
 **Relates to:** SDD §2.3, §6.2, §13, §16.2 · amends [ADR-0005](./0005-hashed-portal-tokens.md) (how the portal reads) and [ADR-0006](./0006-server-only-data-access.md) (where the service role lives, and where the log is written) · extends [ADR-0009](./0009-session-record-column-revoke.md) · companion to [ADR-0011](./0011-portal-link-in-the-fragment.md)
+
+> **Naming note, 2026-12-31.** This ADR originally referred to its two migrations by reserved numbers. They are now named instead, because other PRs merge first and take those numbers; the decision is unchanged.
 
 ## Context
 
@@ -49,7 +51,7 @@ The #37 review asked whether forgetting the filter could be made impossible rath
 * **Procedure.** The operator inserts a grant, then runs `generateLink` for the tenant. The hook binds the grant to the new session id and stamps both claims on that session's token and on every refresh.
 * **The hook refuses `magiclink` and `password` issuance that has no grant.** Instructors never sign in those ways (they use phone OTP, SDD §6.1). This is what makes the tooling a control rather than a convention: the service key can still call `generateLink`, but the token it produces is refused unless a grant exists.
 * **`today_screen` and `read_session_records` behave the same way:** both log `('support', engineer)`. `today_screen` changes from refusing to logging.
-* **The hook is unverified.** It has to be spiked on staging after 0008. The open points are the hook's `authentication_method` values, whether `session_id` is stable across refresh, and whether email-OTP fallback shares a method value with the flow we refuse. **If the hook cannot do this, the fallback is already decided:**
+* **The hook is unverified.** It has to be spiked on staging after the `portal_database_login` migration. The open points are the hook's `authentication_method` values, whether `session_id` is stable across refresh, and whether email-OTP fallback shares a method value with the flow we refuse. **If the hook cannot do this, the fallback is already decided:**
   * `impersonated_by` becomes a reserved claim, and **both** functions refuse it (`42501`).
   * Support reads go only through the dashboard SQL editor, after the operator calls the `postgres`-only `support_log_access(...)`, with pgaudit `read` enabled on role `postgres`.
 
@@ -62,11 +64,11 @@ The #37 review asked whether forgetting the filter could be made impossible rath
 
 | Step | Contents |
 |---|---|
-| **0008** containment (`database`) | the roles, the three functions, the `service_role` revoke. In the same PR: the `scripts/test-live-rls.mjs` rewrite (each tenant seeds through its own JWT; the service key is used only for `auth.admin.createUser`/`deleteUser`), `verify-live-schema.sh` step 4 asserting containment on the live project, and the #37 assertion "service_role CAN read bride.phone" flipped |
-| **0009** (`database`) | `log_access`, the `INSERT` revoke, the `today_screen` change, and the support claim — the hook or the fallback. The instructor-path half lands either way |
+| **`portal_database_login`** containment (`database`) | the roles, the three functions, the `service_role` revoke. In the same PR: the `scripts/test-live-rls.mjs` rewrite (each tenant seeds through its own JWT; the service key is used only for `auth.admin.createUser`/`deleteUser`), `verify-live-schema.sh` step 4 asserting containment on the live project, and the #37 assertion "service_role CAN read bride.phone" flipped |
+| **Access-log migration** (`database`) | `log_access`, the `INSERT` revoke, the `today_screen` change, and the support claim — the hook or the fallback. The instructor-path half lands either way |
 | **Composite tenant FKs** | moved out of #53 to their own ticket |
 
-**Merge gate for 0008** (the `infra` sub-ticket, step 1): a real login and a real function call as `portal_reader` through Supavisor, on staging. 0008 does not merge until that succeeds or the fallback below is in place.
+**Merge gate for the `portal_database_login` migration** (PR #61; the `infra` sub-ticket, #56 step 1): a real login and a real function call as `portal_reader` through Supavisor, on staging. It does not merge until that succeeds or the fallback below is in place. **This gate still applies to #61, and as of 2026-12-31 the check has not been done.**
 
 ## Alternatives rejected
 
@@ -97,8 +99,8 @@ The #37 review asked whether forgetting the filter could be made impossible rath
 
 What changes is who can do this. Before this decision, every deployed environment that ran the portal held the key. After it, only the operator's keychain does. Against a leak of anything deployed, support attribution is now honest. Against the operator, it remains a procedure backed by an audit log, and is described as one.
 
-**The staging harness is rewritten.** `scripts/test-live-rls.mjs` currently seeds through the service key. In the 0008 PR it seeds each tenant through that tenant's own JWT, and uses the service key only for `auth.admin.createUser`/`deleteUser`. The rewrite makes the harness slower and more code. It also means the harness exercises the same grants the product uses, which the old harness did not.
+**The staging harness is rewritten.** `scripts/test-live-rls.mjs` currently seeds through the service key. In the `portal_database_login` PR it seeds each tenant through that tenant's own JWT, and uses the service key only for `auth.admin.createUser`/`deleteUser`. The rewrite makes the harness slower and more code. It also means the harness exercises the same grants the product uses, which the old harness did not.
 
-**Invariant 5 changes its wording, and from 0008 the database enforces it.** CLAUDE.md invariant 5 now names `PORTAL_DATABASE_URL`, the `portal_*` functions, and two lint clauses. The old text, "the service-role key exists in `lib/data/portal.ts` only, reading `portal_session_view` with an explicit `bride_id` filter", describes the design this ADR replaces. Until 0008 lands, the old mechanism is what is deployed.
+**Invariant 5 changes its wording, and the database enforces it only once the `portal_database_login` migration is applied.** CLAUDE.md invariant 5 now names `PORTAL_DATABASE_URL`, the `portal_*` functions, and two lint clauses. The old text, "the service-role key exists in `lib/data/portal.ts` only, reading `portal_session_view` with an explicit `bride_id` filter", describes the design this ADR replaces. Until then, the old mechanism is what is deployed.
 
 **Not settled by this exchange: the portal's Storage reads.** SDD §2.2 and §3.7 have the portal reaching shared materials (story E3) in Storage, and signed URLs have so far been minted with the service key. With the key in no deployed environment, `portal.ts` has no credential that can mint them. The exchange did not address this. It needs a design before E3's portal half is built, by `backend` and `database` with a `security` review. The options include a narrowly scoped Storage credential, a server-side stream, or a definer function that returns only object paths, which a separate signer turns into URLs. It is recorded here so the answer cannot be "put the service key back for Storage" by default.

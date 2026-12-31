@@ -3,7 +3,7 @@
 **Status:** Accepted · July 2026
 **Relates to:** SDD §6.2, §12.4
 
-> **Amended by [ADR-0011](./0011-portal-link-in-the-fragment.md): the token travels in the URL fragment (`/p#<token>`), not the path, and is exchanged by form POST for a short MAC'd session cookie** — so it never reaches the host's logs. **Amended by [ADR-0010](./0010-portal-database-login.md), effective from migration 0008: `portal.ts` holds no service-role client;** it calls hash-keyed, self-logging definer functions as a dedicated `portal_reader` login, so the "explicit `bride_id` filter" below is replaced by a predicate the caller cannot write. Generation, hash-only storage, expiry, revocation and the rejection of JWTs stand. The text below is unchanged, as the record of what was decided.
+> **Amended by [ADR-0011](./0011-portal-link-in-the-fragment.md): the token travels in the URL fragment (`/p#<token>`), not the path, and is exchanged by form POST for a short MAC'd session cookie** — so it never reaches the host's logs. **Amended by [ADR-0010](./0010-portal-database-login.md), effective only once the `portal_database_login` migration (#53) is applied: `portal.ts` holds no service-role client;** it calls hash-keyed, self-logging definer functions as a dedicated `portal_reader` login, so the "explicit `bride_id` filter" below is replaced by a predicate the caller cannot write. Generation, hash-only storage, expiry, revocation and the rejection of JWTs stand. The text below is unchanged, as the record of what was decided.
 
 ## Context
 
