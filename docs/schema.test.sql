@@ -26,6 +26,10 @@ insert into session_record (session_id, tenant_id, private_note, needs_review_no
   ('a3000000-0000-4000-8000-000000000001', :A, 'A private note', 'A review note'),
   ('b3000000-0000-4000-8000-000000000001', :B, 'B private note', 'B review note');
 
+insert into payment (id, tenant_id, course_id, amount, method, paid_at) values
+  ('a4000000-0000-4000-8000-000000000001', :A, 'a2000000-0000-4000-8000-000000000001', 100, 'bit',  current_date),
+  ('b4000000-0000-4000-8000-000000000001', :B, 'b2000000-0000-4000-8000-000000000001', 200, 'cash', current_date);
+
 -- risk-tier fixtures, all under tenant A
 insert into bride (id, tenant_id, first_name, wedding_date, status) values
   ('a1000000-0000-4000-8000-0000000000c1', :A, 'Crit',   current_date + 28,  'active'),
@@ -118,6 +122,25 @@ begin
   update bride set first_name = 'Hacked' where id = 'b1000000-0000-4000-8000-000000000001';
   get diagnostics n = row_count;
   if n <> 0 then raise exception 'FAIL: updated % of tenant B rows', n; end if;
+
+  -- 6b. payments (#12): another tenant's are invisible by primary key, cannot
+  -- be changed, and cannot be written in her name
+  select count(*) into n from payment where id = 'b4000000-0000-4000-8000-000000000001';
+  if n <> 0 then raise exception 'FAIL: tenant A read a tenant B payment by id'; end if;
+  select count(*) into n from payment where id = 'a4000000-0000-4000-8000-000000000001';
+  if n <> 1 then raise exception 'FAIL: tenant A cannot read its own payment'; end if;
+  update payment set amount = 1 where id = 'b4000000-0000-4000-8000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'FAIL: updated % of tenant B payments', n; end if;
+  delete from payment where id = 'b4000000-0000-4000-8000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'FAIL: deleted % of tenant B payments', n; end if;
+  begin
+    insert into payment (tenant_id, course_id, amount, method, paid_at) values
+      ('b0000000-0000-4000-8000-000000000002', 'b2000000-0000-4000-8000-000000000001', 1, 'cash', current_date);
+    raise exception 'FAIL: WITH CHECK allowed a payment under a foreign tenant_id';
+  exception when insufficient_privilege then null;
+  end;
 
   -- 7. access_log is append-only for instructors
   insert into access_log (tenant_id, actor_kind, actor_id, bride_id, action, resource)
@@ -2201,6 +2224,838 @@ end $$;
 drop schema test37 cascade;
 -- =============================================================
 -- END #37
+-- =============================================================
+
+-- =============================================================
+-- BEGIN #11 — curriculum templates: reorder, duplicate, archive
+-- Requires migration 0008_curriculum_rpcs.sql.
+-- =============================================================
+-- Seeded as superuser. Ids: 11…a* tenant A, 11…b* tenant B.
+reset role;
+reset request.jwt.claims;
+insert into curriculum (id, tenant_id, name, description, default_session_count, default_price) values
+  ('11000000-0000-4000-8000-0000000000a1', 'a0000000-0000-4000-8000-000000000001', 'A template', 'desc', 4, 1200.50),
+  ('11000000-0000-4000-8000-0000000000b1', 'b0000000-0000-4000-8000-000000000002', 'B template', null, 2, null);
+insert into curriculum_topic (id, tenant_id, curriculum_id, order_index, title, description, estimated_minutes, deleted_at) values
+  ('11100000-0000-4000-8000-0000000000a1', 'a0000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1', 1, 'A1', 'd1', 45, null),
+  ('11100000-0000-4000-8000-0000000000a2', 'a0000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1', 2, 'A2', null, null, null),
+  -- soft-deleted, sitting between live topics: it still occupies position 3
+  ('11100000-0000-4000-8000-0000000000af', 'a0000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1', 3, 'A gone', null, null, now()),
+  ('11100000-0000-4000-8000-0000000000a3', 'a0000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1', 4, 'A3', null, 30, null),
+  ('11100000-0000-4000-8000-0000000000b1', 'b0000000-0000-4000-8000-000000000002', '11000000-0000-4000-8000-0000000000b1', 1, 'B1', null, null, null),
+  ('11100000-0000-4000-8000-0000000000b2', 'b0000000-0000-4000-8000-000000000002', '11000000-0000-4000-8000-0000000000b1', 2, 'B2', null, null, null);
+insert into course (id, tenant_id, bride_id, curriculum_id, curriculum_snapshot, status) values
+  ('11200000-0000-4000-8000-0000000000a1', 'a0000000-0000-4000-8000-000000000001',
+   'a1000000-0000-4000-8000-000000000001', '11000000-0000-4000-8000-0000000000a1',
+   '{"topics":[{"title":"A1"}]}', 'draft');
+
+-- Everything a tenant's curricula consist of, to the byte (updated_at too).
+create schema test11;
+grant usage on schema test11 to authenticated;
+create function test11.fingerprint(cur uuid) returns text language sql as $$
+  select (select c::text from public.curriculum c where c.id = cur) || E'\n' ||
+         (select string_agg(t::text, E'\n' order by t.id)
+            from public.curriculum_topic t where t.curriculum_id = cur)
+$$;
+create function test11.live_order(cur uuid) returns text language sql as $$
+  select string_agg(title, ',' order by order_index)
+    from public.curriculum_topic where curriculum_id = cur and deleted_at is null
+$$;
+grant execute on all functions in schema test11 to authenticated;
+create table test11.before as
+  select 'b' as what, test11.fingerprint('11000000-0000-4000-8000-0000000000b1') as v
+  union all
+  select 'course', c::text from course c where id = '11200000-0000-4000-8000-0000000000a1';
+-- Two null fingerprints would compare equal: a baseline must exist.
+alter table test11.before alter column v set not null;
+grant select, insert on test11.before to authenticated;
+
+-- ---------- shape and grants ----------
+do $$
+declare r record; n int := 0;
+begin
+  for r in
+    select p.oid, p.oid::regprocedure as fn, p.prosecdef, p.proconfig, p.prosrc
+      from pg_proc p
+     where p.pronamespace = 'public'::regnamespace
+       and p.proname in ('list_curricula','get_curriculum','create_curriculum','add_curriculum_topic',
+                         'update_curriculum_topic','reorder_curriculum_topics','duplicate_curriculum','archive_curriculum')
+  loop
+    n := n + 1;
+    if r.prosecdef then raise exception 'FAIL: % is SECURITY DEFINER', r.fn; end if;
+    if r.proconfig is null or not ('search_path=pg_catalog, pg_temp' = any (r.proconfig)) then
+      raise exception 'FAIL: % search_path is %', r.fn, r.proconfig;
+    end if;
+    if not has_function_privilege('authenticated', r.oid, 'EXECUTE') then
+      raise exception 'FAIL: authenticated cannot execute %', r.fn;
+    end if;
+    if has_function_privilege('anon', r.oid, 'EXECUTE')
+       or has_function_privilege('service_role', r.oid, 'EXECUTE') then
+      raise exception 'FAIL: anon or service_role can execute %', r.fn;
+    end if;
+    -- lib/data/ calls these unlogged (subjects "none"), which is only right
+    -- while they touch nothing but templates. search_path resolves no name in
+    -- `public`, so a relation must be written public.<name>; quoting it or
+    -- building the statement as text would hide it from that match.
+    if r.prosrc ~ '"' or r.prosrc ~* '\mexecute\M' or r.prosrc ~* '_to_xml' then
+      raise exception 'FAIL: % uses a quoted identifier or dynamic SQL', r.fn;
+    end if;
+    if exists (select 1 from regexp_matches(r.prosrc, '\mpublic\s*\.\s*(\w+)', 'gi') m
+                where lower(m[1]) not in ('curriculum', 'curriculum_topic')) then
+      raise exception 'FAIL: % reaches a relation other than curriculum/curriculum_topic', r.fn;
+    end if;
+  end loop;
+  if n <> 8 then raise exception 'FAIL: found % curriculum functions, expected 8', n; end if;
+
+  -- the constraint reorder depends on, as SDD §3.3 states it
+  if not exists (select 1 from pg_constraint where conname = 'curriculum_topic_order_uniq'
+                   and condeferrable and condeferred) then
+    raise exception 'FAIL: curriculum_topic_order_uniq is not deferrable initially deferred';
+  end if;
+  -- one FK from topic to curriculum: two would make PostgREST embeds ambiguous
+  select count(*) into n from pg_constraint
+   where conrelid = 'public.curriculum_topic'::regclass and contype = 'f'
+     and confrelid = 'public.curriculum'::regclass;
+  if n <> 1 then raise exception 'FAIL: % FKs from curriculum_topic to curriculum, expected 1', n; end if;
+  raise notice 'PASS: #11 functions are invoker, pinned, authenticated-only, and touch only templates';
+end $$;
+
+-- ---------- callers who may not execute, and a caller with no identity ----------
+set role anon;
+do $$ begin
+  perform public.list_curricula(true);
+  raise exception 'FAIL: anon executed list_curricula';
+exception when insufficient_privilege then null; end $$;
+reset role;
+set role service_role;
+do $$ begin
+  perform public.archive_curriculum('11000000-0000-4000-8000-0000000000a1');
+  raise exception 'FAIL: service_role executed archive_curriculum';
+exception when insufficient_privilege then null; end $$;
+reset role;
+set role authenticated;
+set request.jwt.claims = '{}';
+do $$
+declare q text; st text;
+begin
+  foreach q in array array[
+    $q$select create_curriculum('x')$q$,
+    $q$select add_curriculum_topic('11000000-0000-4000-8000-0000000000a1', 'x')$q$,
+    $q$select update_curriculum_topic('11100000-0000-4000-8000-0000000000a1', 'x', null, null)$q$,
+    $q$select reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', '{}')$q$,
+    $q$select duplicate_curriculum('11000000-0000-4000-8000-0000000000a1', 'x')$q$,
+    $q$select archive_curriculum('11000000-0000-4000-8000-0000000000a1')$q$]
+  loop
+    st := null;
+    begin execute q; exception when others then st := sqlstate; end;
+    if st is distinct from '28000' then raise exception 'FAIL: no JWT: % gave %', q, st; end if;
+  end loop;
+  if exists (select 1 from list_curricula(true))
+     or get_curriculum('11000000-0000-4000-8000-0000000000a1') is not null then
+    raise exception 'FAIL: a caller with no identity read a curriculum';
+  end if;
+end $$;
+
+-- ---------- reorder, as tenant A ----------
+set request.jwt.claims = '{"sub":"a0000000-0000-4000-8000-000000000001"}';
+-- autocommit: a genuine duplicate would fail at this statement's own commit
+select reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', array[
+  '11100000-0000-4000-8000-0000000000a3', '11100000-0000-4000-8000-0000000000a1',
+  '11100000-0000-4000-8000-0000000000a2']::uuid[]);
+do $$
+declare txt text; ids uuid[]; bad uuid[]; st text;
+begin
+  select string_agg(title || order_index, ',' order by order_index) into txt
+    from curriculum_topic where curriculum_id = '11000000-0000-4000-8000-0000000000a1';
+  if txt is distinct from 'A31,A12,A23,A gone4' then raise exception 'FAIL: order after reorder is %', txt; end if;
+
+  -- lists that are not exactly the live topics, each once
+  foreach txt in array array[
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2,11100000-0000-4000-8000-0000000000af}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2,11100000-0000-4000-8000-0000000000b1}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2,11100000-0000-4000-8000-0000000000a3,11100000-0000-4000-8000-0000000000b1}',
+    '{11100000-0000-4000-8000-0000000000a1,11100000-0000-4000-8000-0000000000a2,NULL}',
+    '{}', null]
+  loop
+    st := null;
+    begin perform reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', txt::uuid[]);
+    exception when others then st := sqlstate; end;
+    if st is distinct from 'P0002' then raise exception 'FAIL: reorder with % gave %', txt, st; end if;
+  end loop;
+  if test11.live_order('11000000-0000-4000-8000-0000000000a1') is distinct from 'A3,A1,A2' then
+    raise exception 'FAIL: a refused reorder changed the order';
+  end if;
+  raise notice 'PASS: #11 reorder commits; a list that is not the live topics is refused';
+end $$;
+
+-- A genuine duplicate still fails, and only when the constraint is checked.
+begin;
+update curriculum_topic set order_index = 1 where id = '11100000-0000-4000-8000-0000000000a2';
+do $$ begin
+  set constraints curriculum_topic_order_uniq immediate;   -- the check COMMIT makes
+  raise exception 'FAIL: a duplicate order_index passed the commit-time check';
+exception when unique_violation then
+  raise notice 'PASS: #11 a genuine duplicate order_index fails at commit';
+end $$;
+rollback;
+
+-- One UPDATE, and it really does collide while running: with the same
+-- constraint made non-deferrable, the same call fails. Rolled back.
+reset role;
+begin;
+create table test11.stmts (op text);
+grant insert, select on test11.stmts to authenticated;
+create function test11.count_stmt() returns trigger language plpgsql as
+  $$ begin insert into test11.stmts values (tg_op); return null; end $$;
+create trigger test11_stmt after insert or update or delete on public.curriculum_topic
+  for each statement execute function test11.count_stmt();
+set local role authenticated;
+select reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', array[
+  '11100000-0000-4000-8000-0000000000a1', '11100000-0000-4000-8000-0000000000a2',
+  '11100000-0000-4000-8000-0000000000a3']::uuid[]);
+set constraints all immediate;
+reset role;
+do $$
+declare txt text;
+begin
+  select string_agg(op, ',') into txt from test11.stmts;
+  if txt is distinct from 'UPDATE' then raise exception 'FAIL: reorder issued [%], expected one UPDATE', txt; end if;
+end $$;
+alter table public.curriculum_topic drop constraint curriculum_topic_order_uniq;
+alter table public.curriculum_topic add constraint curriculum_topic_order_uniq unique (curriculum_id, order_index);
+set local role authenticated;
+do $$ begin
+  perform reorder_curriculum_topics('11000000-0000-4000-8000-0000000000a1', array[
+    '11100000-0000-4000-8000-0000000000a3', '11100000-0000-4000-8000-0000000000a2',
+    '11100000-0000-4000-8000-0000000000a1']::uuid[]);
+  raise exception 'FAIL: the reorder never collided mid-statement, so the test above proves nothing';
+exception when unique_violation then
+  raise notice 'PASS: #11 reorder is one UPDATE that collides mid-statement and relies on the deferral';
+end $$;
+rollback;
+
+-- ---------- duplicate: independent in both directions ----------
+set role authenticated;
+insert into test11.before
+  select 'a', test11.fingerprint('11000000-0000-4000-8000-0000000000a1');
+insert into test11.before
+  select 'copy_id', duplicate_curriculum('11000000-0000-4000-8000-0000000000a1', ' A copy ')::text;
+do $$
+declare src uuid := '11000000-0000-4000-8000-0000000000a1'; dup uuid; n int; txt text; c curriculum;
+begin
+  select v::uuid into dup from test11.before where what = 'copy_id';
+  select * into c from curriculum where id = dup;
+  if c.name is distinct from 'A copy' or c.description is distinct from 'desc'
+     or c.default_session_count is distinct from 4 or c.default_price is distinct from 1200.50
+     or c.is_archived is distinct from false or c.tenant_id is distinct from auth.uid() then
+    raise exception 'FAIL: the copy is %', c;
+  end if;
+  select string_agg(concat_ws(':', order_index, title, description, estimated_minutes), ',' order by order_index)
+    into txt from curriculum_topic where curriculum_id = dup;
+  if txt is distinct from '1:A3:30,2:A1:d1:45,3:A2' then raise exception 'FAIL: copied topics are %', txt; end if;
+  select count(*) into n from curriculum_topic a join curriculum_topic b on a.id = b.id
+   where a.curriculum_id = src and b.curriculum_id = dup;
+  if n <> 0 then raise exception 'FAIL: the copy shares % topic rows', n; end if;
+end $$;
+-- edit, extend and reorder the copy: the original stays byte-identical
+do $$
+declare dup uuid; ids uuid[];
+begin
+  select v::uuid into dup from test11.before where what = 'copy_id';
+  select array_agg(id order by order_index desc) into ids from curriculum_topic where curriculum_id = dup;
+  perform update_curriculum_topic(ids[1], 'changed', 'changed', 5::smallint);
+  perform reorder_curriculum_topics(dup, ids);
+  perform add_curriculum_topic(dup, 'extra');
+  if test11.live_order(dup) is distinct from 'changed,A1,A3,extra' then
+    raise exception 'FAIL: edits to the copy gave %', test11.live_order(dup);
+  end if;
+  if test11.fingerprint('11000000-0000-4000-8000-0000000000a1') is distinct from
+     (select v from test11.before where what = 'a') then
+    raise exception 'FAIL: editing the copy changed the original';
+  end if;
+end $$;
+insert into test11.before
+  select 'copy', test11.fingerprint(v::uuid) from test11.before where what = 'copy_id';
+-- and the reverse: edit, extend, reorder and archive the original
+do $$
+declare
+  src uuid := '11000000-0000-4000-8000-0000000000a1';
+  dup uuid; v_new uuid; n int;
+begin
+  select v::uuid into dup from test11.before where what = 'copy_id';
+  v_new := add_curriculum_topic(src, ' A4 ', null, 20::smallint);
+  select order_index into n from curriculum_topic where id = v_new and title = 'A4';
+  if n is distinct from 5 then   -- after the soft-deleted topic at 4, not onto it
+    raise exception 'FAIL: a new topic landed at %, expected 5', n;
+  end if;
+  perform update_curriculum_topic('11100000-0000-4000-8000-0000000000a1', 'A1 edited', null, null);
+  perform reorder_curriculum_topics(src, array[v_new, '11100000-0000-4000-8000-0000000000a1',
+    '11100000-0000-4000-8000-0000000000a2', '11100000-0000-4000-8000-0000000000a3']::uuid[]);
+  if test11.live_order(src) is distinct from 'A4,A1 edited,A2,A3' then
+    raise exception 'FAIL: edits to the original gave %', test11.live_order(src);
+  end if;
+  if archive_curriculum(src) is distinct from src or archive_curriculum(src) is distinct from src then
+    raise exception 'FAIL: archiving is not idempotent';
+  end if;
+  if test11.fingerprint(dup) is distinct from (select v from test11.before where what = 'copy') then
+    raise exception 'FAIL: editing or archiving the original changed the copy';
+  end if;
+  raise notice 'PASS: #11 a duplicate and its original are independent in both directions';
+
+  -- ---------- archive: hidden from the default list, readable, provenance kept ----------
+  if exists (select 1 from list_curricula() l where l.id = src)
+     or not exists (select 1 from list_curricula(true) l where l.id = src and l.is_archived and l.topic_count = 4) then
+    raise exception 'FAIL: the archived curriculum is listed wrongly';
+  end if;
+  if get_curriculum(src) ->> 'is_archived' is distinct from 'true'
+     or get_curriculum(src) ->> 'default_price' is distinct from '1200.50'
+     or get_curriculum(src) #>> '{topics,1,title}' is distinct from 'A1 edited' then
+    raise exception 'FAIL: the archived curriculum reads as %', get_curriculum(src);
+  end if;
+  if (select c::text from course c where id = '11200000-0000-4000-8000-0000000000a1')
+     is distinct from (select v from test11.before where what = 'course') then
+    raise exception 'FAIL: editing or archiving a curriculum changed a course taught from it';
+  end if;
+  select count(*) into n from course c join curriculum k on k.id = c.curriculum_id
+   where c.id = '11200000-0000-4000-8000-0000000000a1' and k.is_archived;
+  if n <> 1 then raise exception 'FAIL: the course lost its curriculum provenance'; end if;
+  raise notice 'PASS: #11 archiving keeps the curriculum readable and the course untouched';
+end $$;
+
+-- ---------- tenant B's curricula, as tenant A ----------
+-- Every refusal is the same one a nonexistent id gets.
+do $$
+declare q text; target text; st text;
+begin
+  foreach q in array array[
+    $q$select add_curriculum_topic('11000000-0000-4000-8000-0000000000%s', 'x')$q$,
+    $q$select update_curriculum_topic('11100000-0000-4000-8000-0000000000%s', 'x', null, null)$q$,
+    $q$select reorder_curriculum_topics('11000000-0000-4000-8000-0000000000%s', array['11100000-0000-4000-8000-0000000000b2','11100000-0000-4000-8000-0000000000b1']::uuid[])$q$,
+    $q$select duplicate_curriculum('11000000-0000-4000-8000-0000000000%s', 'x')$q$,
+    $q$select archive_curriculum('11000000-0000-4000-8000-0000000000%s')$q$]
+  loop
+    foreach target in array array['b1', 'ff'] loop   -- B's, nobody's
+      st := null;
+      begin execute format(q, target); exception when others then st := sqlstate; end;
+      if st is distinct from 'P0002' then
+        raise exception 'FAIL: tenant A, target %: % gave %', target, q, st;
+      end if;
+    end loop;
+  end loop;
+  if get_curriculum('11000000-0000-4000-8000-0000000000b1') is not null
+     or exists (select 1 from list_curricula(true) l where l.name = 'B template') then
+    raise exception 'FAIL: tenant A read tenant B''s curriculum';
+  end if;
+
+  -- directly on the table: her own tenant_id, B's curriculum. RLS passes;
+  -- the composite key refuses, and says the same for an id nobody has.
+  foreach target in array array['b1', 'ff'] loop
+    st := null;
+    begin
+      insert into curriculum_topic (tenant_id, curriculum_id, order_index, title)
+        values (auth.uid(), ('11000000-0000-4000-8000-0000000000' || target)::uuid, 3, 'squat');
+    exception when others then st := sqlstate; end;
+    if st is distinct from '23503' then
+      raise exception 'FAIL: a topic under a foreign curriculum (%) gave %', target, st;
+    end if;
+  end loop;
+
+  -- blank names are refused before anything is written
+  foreach q in array array[
+    $q$select create_curriculum('  ')$q$,
+    $q$select add_curriculum_topic('11000000-0000-4000-8000-0000000000a1', '')$q$,
+    $q$select update_curriculum_topic('11100000-0000-4000-8000-0000000000a1', null, null, null)$q$,
+    $q$select duplicate_curriculum('11000000-0000-4000-8000-0000000000a1', ' ')$q$]
+  loop
+    st := null;
+    begin execute q; exception when others then st := sqlstate; end;
+    if st is distinct from '22023' then raise exception 'FAIL: % gave %', q, st; end if;
+  end loop;
+end $$;
+
+reset role;
+reset request.jwt.claims;
+do $$ begin
+  if test11.fingerprint('11000000-0000-4000-8000-0000000000b1') is distinct from
+     (select v from test11.before where what = 'b') then
+    raise exception 'FAIL: tenant A changed tenant B''s curriculum';
+  end if;
+  raise notice 'PASS: #11 another tenant''s curricula are unreachable and unchanged';
+end $$;
+drop schema test11 cascade;
+-- =============================================================
+-- END #11
+-- =============================================================
+
+-- =============================================================
+-- BEGIN #14 — complete_course / reopen_course; Today without finished courses
+-- Requires migration 0009_complete_course.sql.
+-- =============================================================
+-- Tenants (literal: psql does not interpolate :vars inside DO blocks):
+--   J = 14000000-0000-4000-8000-0000000000a0  the caller
+--   K = 14000000-0000-4000-8000-0000000000b0  another tenant
+-- J1 has two courses; J2 one course with leftover sessions; J3 a draft and a
+-- cancelled course. "Today" is 2031-03-10.
+reset role;
+reset request.jwt.claims;
+set timezone = 'UTC';
+
+insert into instructor (id, full_name, phone) values
+  ('14000000-0000-4000-8000-0000000000a0', 'Tenant J (#14)', '050-0000141'),
+  ('14000000-0000-4000-8000-0000000000b0', 'Tenant K (#14)', '050-0000142');
+insert into bride (id, tenant_id, first_name, wedding_date, status) values
+  ('14100000-0000-4000-8000-0000000000a1', '14000000-0000-4000-8000-0000000000a0', 'J1', date '2031-04-01', 'active'),
+  ('14100000-0000-4000-8000-0000000000a2', '14000000-0000-4000-8000-0000000000a0', 'J2', date '2031-04-01', 'active'),
+  ('14100000-0000-4000-8000-0000000000a3', '14000000-0000-4000-8000-0000000000a0', 'J3', date '2031-04-01', 'active'),
+  ('14100000-0000-4000-8000-0000000000b1', '14000000-0000-4000-8000-0000000000b0', 'K1', date '2031-04-01', 'active');
+insert into course (id, tenant_id, bride_id, curriculum_snapshot, target_end_date, status) values
+  ('14200000-0000-4000-8000-0000000000a1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a1', '{}', date '2031-03-18', 'active'),
+  ('14200000-0000-4000-8000-0000000000a9', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a1', '{}', date '2031-03-18', 'draft'),
+  ('14200000-0000-4000-8000-0000000000a2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a2', '{}', date '2031-03-18', 'active'),
+  ('14200000-0000-4000-8000-0000000000a3', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a3', '{}', date '2031-03-18', 'draft'),
+  ('14200000-0000-4000-8000-0000000000a4', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000a3', '{}', date '2031-03-18', 'cancelled'),
+  ('14200000-0000-4000-8000-0000000000b1', '14000000-0000-4000-8000-0000000000b0', '14100000-0000-4000-8000-0000000000b1', '{}', date '2031-03-18', 'active');
+insert into session (id, tenant_id, course_id, order_index, scheduled_at, status, deleted_at) values
+  ('14300000-0000-4000-8000-0000000000a1', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a1', 1, '2031-03-03 15:00+00', 'done',      null),
+  -- J2: one done today, one planned today, one planned later, one unscheduled;
+  -- plus a cancelled and a soft-deleted planned one, neither outstanding
+  ('14300000-0000-4000-8000-0000000000b1', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 1, '2031-03-10 09:00+00', 'done',      null),
+  ('14300000-0000-4000-8000-0000000000b2', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 2, '2031-03-10 15:00+00', 'planned',   null),
+  ('14300000-0000-4000-8000-0000000000b3', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 3, '2031-03-17 15:00+00', 'planned',   null),
+  ('14300000-0000-4000-8000-0000000000b4', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 4, null,                  'planned',   null),
+  ('14300000-0000-4000-8000-0000000000b5', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 5, '2031-03-09 15:00+00', 'cancelled', null),
+  ('14300000-0000-4000-8000-0000000000b6', '14000000-0000-4000-8000-0000000000a0', '14200000-0000-4000-8000-0000000000a2', 6, '2031-03-20 15:00+00', 'planned',   now());
+
+-- ---------- shape and grants ----------
+do $$
+declare
+  sig text;
+  f   pg_proc%rowtype;
+begin
+  foreach sig in array array['public.complete_course(uuid,integer)', 'public.reopen_course(uuid)'] loop
+    select * into f from pg_proc where oid = to_regprocedure(sig);
+    if f.oid is null then raise exception 'FAIL: % is missing', sig; end if;
+    if f.prosecdef then raise exception 'FAIL: % is SECURITY DEFINER (invariant 1)', sig; end if;
+    if f.prokind <> 'f' then raise exception 'FAIL: % is not a function; a procedure can COMMIT midway', sig; end if;
+    if f.proconfig is distinct from array['search_path=pg_catalog, pg_temp'] then
+      raise exception 'FAIL: % search_path is %', sig, f.proconfig;
+    end if;
+    if not has_function_privilege('authenticated', f.oid, 'execute') then
+      raise exception 'FAIL: authenticated cannot execute %', sig;
+    end if;
+    if has_function_privilege('anon', f.oid, 'execute')
+       or has_function_privilege('service_role', f.oid, 'execute')
+       or exists (select 1 from aclexplode(f.proacl) a where a.grantee = 0) then
+      raise exception 'FAIL: % is executable beyond authenticated', sig;
+    end if;
+  end loop;
+  raise notice 'PASS: complete_course/reopen_course are invoker-rights, pinned, granted only to authenticated';
+end $$;
+
+-- ---------- refusals: other tenant, wrong state, no caller ----------
+set role authenticated;
+set request.jwt.claims = '{"sub":"14000000-0000-4000-8000-0000000000b0"}';
+do $$
+declare c uuid;
+begin
+  -- K addresses J's courses by primary key, acknowledging everything
+  foreach c in array array['14200000-0000-4000-8000-0000000000a1', '14200000-0000-4000-8000-0000000000a2']::uuid[] loop
+    begin
+      perform complete_course(c, 1000);
+      raise exception 'FAIL: tenant K completed tenant J''s course';
+    exception when no_data_found then null;
+    end;
+    begin
+      perform reopen_course(c);
+      raise exception 'FAIL: tenant K reopened tenant J''s course';
+    exception when no_data_found then null;
+    end;
+  end loop;
+end $$;
+
+set request.jwt.claims = '{"sub":"14000000-0000-4000-8000-0000000000a0"}';
+do $$
+declare c uuid;
+begin
+  -- draft, cancelled, nonexistent: indistinguishable from "not yours"
+  foreach c in array array['14200000-0000-4000-8000-0000000000a3', '14200000-0000-4000-8000-0000000000a4',
+                           '14200000-0000-4000-8000-0000000000ff', null]::uuid[] loop
+    begin
+      perform complete_course(c, 1000);
+      raise exception 'FAIL: completed course % from a state that does not allow it', c;
+    exception when no_data_found then null;
+    end;
+    begin
+      perform reopen_course(c);
+      raise exception 'FAIL: reopened course % from a state that does not allow it', c;
+    exception when no_data_found then null;
+    end;
+  end loop;
+end $$;
+
+set request.jwt.claims = '{}';
+do $$
+begin
+  begin
+    perform complete_course('14200000-0000-4000-8000-0000000000a1');
+    raise exception 'FAIL: complete_course ran without a caller';
+  exception when invalid_authorization_specification then null;
+  end;
+  begin
+    perform reopen_course('14200000-0000-4000-8000-0000000000a1');
+    raise exception 'FAIL: reopen_course ran without a caller';
+  exception when invalid_authorization_specification then null;
+  end;
+end $$;
+
+reset role;
+do $$
+begin
+  if exists (select 1 from course where tenant_id in ('14000000-0000-4000-8000-0000000000a0', '14000000-0000-4000-8000-0000000000b0')
+             and (status = 'completed' or completed_at is not null))
+     or exists (select 1 from bride where tenant_id in ('14000000-0000-4000-8000-0000000000a0', '14000000-0000-4000-8000-0000000000b0')
+                and status <> 'active') then
+    raise exception 'FAIL: a refused call changed a row';
+  end if;
+  raise notice 'PASS: other tenant, wrong state and no caller are all refused, changing nothing';
+end $$;
+
+-- ---------- outstanding sessions, Today, the metric, and back again ----------
+set role authenticated;
+set request.jwt.claims = '{"sub":"14000000-0000-4000-8000-0000000000a0"}';
+do $$
+declare
+  r        record;
+  before_s text;
+  doc      jsonb;
+  n        int;
+  J2 constant uuid := '14200000-0000-4000-8000-0000000000a2';
+begin
+  select string_agg(s::text, '|' order by s.id) into before_s from session s where s.course_id = J2;
+
+  -- Baseline: J2 ranks critical and both of her sessions are on today's list.
+  select risk_level::text as lvl into r from course_risk(date '2031-03-10') where course_id = J2;
+  if r.lvl is distinct from 'critical' then raise exception 'FAIL: fixture J2 ranks %, expected critical', r.lvl; end if;
+  if not exists (select 1 from v_course_risk where course_id = J2) then
+    raise exception 'FAIL: fixture J2 is not in v_course_risk before completion';
+  end if;
+  doc := today_screen(date '2031-03-10', '14500000-0000-4000-8000-000000000001');
+  if jsonb_array_length(doc -> 'sessions_today') <> 2 then
+    raise exception 'FAIL: fixture: % sessions today, expected 2', jsonb_array_length(doc -> 'sessions_today');
+  end if;
+
+  -- Unacknowledged, null, and one fewer than there are: refused, with the count.
+  for n in select * from unnest(array[0, null, 2]) loop
+    select * into r from complete_course(J2, n);
+    if r.outcome is distinct from 'outstanding' or r.outstanding_sessions <> 3 then
+      raise exception 'FAIL: acknowledging % of 3 gave %', n, r;
+    end if;
+  end loop;
+  if exists (select 1 from course where id = J2 and (status <> 'active' or completed_at is not null))
+     or (select status from bride where id = '14100000-0000-4000-8000-0000000000a2') <> 'active' then
+    raise exception 'FAIL: an outstanding refusal changed the course or the bride';
+  end if;
+
+  -- Acknowledged: both statuses, sessions untouched.
+  select * into r from complete_course(J2, 3);
+  if r.outcome <> 'completed' or r.outstanding_sessions <> 3 or r.bride_status <> 'completed' then
+    raise exception 'FAIL: acknowledged completion returned %', r;
+  end if;
+  if not exists (select 1 from course c join bride b on b.id = c.bride_id
+                 where c.id = J2 and c.status = 'completed' and c.completed_at is not null and b.status = 'completed') then
+    raise exception 'FAIL: completion did not set both statuses';
+  end if;
+  if (select string_agg(s::text, '|' order by s.id) from session s where s.course_id = J2) is distinct from before_s then
+    raise exception 'FAIL: completion altered a session';
+  end if;
+
+  -- Gone from the risk list, on the live view and at any date; still a done
+  -- session today, no longer a planned one.
+  if exists (select 1 from v_course_risk where course_id = J2)
+     or exists (select 1 from course_risk(date '2031-03-10') where course_id = J2)
+     or exists (select 1 from course_risk(date '2035-01-01') where course_id = J2) then
+    raise exception 'FAIL: a completed course still ranks';
+  end if;
+  doc := today_screen(date '2031-03-10', '14500000-0000-4000-8000-000000000002');
+  if jsonb_path_exists(doc, '$.courses[*] ? (@.course_id == "14200000-0000-4000-8000-0000000000a2")') then
+    raise exception 'FAIL: a completed course is in today_screen.courses';
+  end if;
+  if (select jsonb_agg(t ->> 'session_id') from jsonb_array_elements(doc -> 'sessions_today') t)
+     is distinct from '["14300000-0000-4000-8000-0000000000b1"]'::jsonb then
+    raise exception 'FAIL: today''s sessions after completion: %', doc -> 'sessions_today';
+  end if;
+
+  -- The metric: this course did not hold every session, and that is countable.
+  if not exists (select 1 from course c where c.id = J2 and c.status = 'completed'
+                 and exists (select 1 from session s where s.course_id = c.id and s.status = 'planned' and s.deleted_at is null)) then
+    raise exception 'FAIL: "completed with sessions never held" is not computable';
+  end if;
+
+  raise notice 'PASS: outstanding sessions are refused with their count, acknowledged explicitly, never altered; Today is clear';
+end $$;
+
+-- A retry, in a later transaction, must not move completed_at.
+do $$
+declare
+  r      record;
+  before timestamptz := (select completed_at from course where id = '14200000-0000-4000-8000-0000000000a2');
+begin
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000a2');
+  if r.outcome <> 'completed' or r.bride_status <> 'completed' then raise exception 'FAIL: retry returned %', r; end if;
+  if (select completed_at from course where id = '14200000-0000-4000-8000-0000000000a2') is distinct from before then
+    raise exception 'FAIL: a retry moved completed_at';
+  end if;
+
+  select * into r from reopen_course('14200000-0000-4000-8000-0000000000a2');
+  if r.bride_status <> 'active' or not exists (
+       select 1 from course where id = '14200000-0000-4000-8000-0000000000a2' and status = 'active' and completed_at is null) then
+    raise exception 'FAIL: reopen did not restore the course and bride (%)', r;
+  end if;
+  if not exists (select 1 from course_risk(date '2031-03-10')
+                 where course_id = '14200000-0000-4000-8000-0000000000a2' and risk_level = 'critical') then
+    raise exception 'FAIL: a reopened course does not rank as it did';
+  end if;
+  raise notice 'PASS: a retry changes nothing; reopen restores the course, the bride and the risk';
+end $$;
+
+-- ---------- a bride with two courses ----------
+do $$
+declare r record;
+begin
+  -- J1's other course is a draft: she is still being taught
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000a1');
+  if r.outcome <> 'completed' or r.bride_status <> 'active' then
+    raise exception 'FAIL: bride with another open course: %', r;
+  end if;
+  update course set status = 'active' where id = '14200000-0000-4000-8000-0000000000a9';
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000a9');
+  if r.bride_status <> 'completed' then
+    raise exception 'FAIL: completing her last open course did not archive her: %', r;
+  end if;
+  -- a status she set after archiving is not overwritten by reopening
+  update bride set status = 'paused' where id = '14100000-0000-4000-8000-0000000000a1';
+  select * into r from reopen_course('14200000-0000-4000-8000-0000000000a9');
+  if r.bride_status <> 'paused' then raise exception 'FAIL: reopen overwrote a later bride status: %', r; end if;
+  raise notice 'PASS: a bride is archived only with her last open course';
+end $$;
+
+-- ---------- a stray draft, a cancelled bride, soft-deleted rows ----------
+reset role;
+insert into bride (id, tenant_id, first_name, status, deleted_at) values
+  ('14100000-0000-4000-8000-0000000000c1', '14000000-0000-4000-8000-0000000000a0', 'stray draft',     'active',    null),
+  ('14100000-0000-4000-8000-0000000000c2', '14000000-0000-4000-8000-0000000000a0', 'cancelled',       'cancelled', null),
+  ('14100000-0000-4000-8000-0000000000c3', '14000000-0000-4000-8000-0000000000a0', 'lead',            'lead',      null),
+  ('14100000-0000-4000-8000-0000000000c4', '14000000-0000-4000-8000-0000000000a0', 'paused',          'paused',    null),
+  ('14100000-0000-4000-8000-0000000000c5', '14000000-0000-4000-8000-0000000000a0', 'deleted course',  'active',    null),
+  ('14100000-0000-4000-8000-0000000000c6', '14000000-0000-4000-8000-0000000000a0', 'deleted bride',   'active',    now()),
+  ('14100000-0000-4000-8000-0000000000c7', '14000000-0000-4000-8000-0000000000a0', 'deleted sibling', 'active',    null);
+insert into course (id, tenant_id, bride_id, curriculum_snapshot, status, deleted_at) values
+  ('14200000-0000-4000-8000-0000000000c1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c1', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000d1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c1', '{}', 'draft',  null),
+  ('14200000-0000-4000-8000-0000000000c2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c2', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c3', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c3', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c4', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c4', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c5', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c5', '{}', 'active', now()),
+  ('14200000-0000-4000-8000-0000000000c6', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c6', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000c7', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c7', '{}', 'active', null),
+  ('14200000-0000-4000-8000-0000000000d7', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000c7', '{}', 'active', now());
+set role authenticated;
+
+do $$
+declare r record;
+begin
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000c1');
+  if r.outcome <> 'completed' or r.bride_status <> 'active' then
+    raise exception 'FAIL: fixture: a draft should hold the bride out of the archive: %', r;
+  end if;
+end $$;
+-- a separate transaction, so that a moved completed_at would show
+do $$
+declare
+  r      record;
+  before timestamptz := (select completed_at from course where id = '14200000-0000-4000-8000-0000000000c1');
+begin
+  update course set deleted_at = now() where id = '14200000-0000-4000-8000-0000000000d1';
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000c1');
+  if r.bride_status is distinct from 'completed'
+     or (select status from bride where id = '14100000-0000-4000-8000-0000000000c1') <> 'completed' then
+    raise exception 'FAIL: with the stray draft gone, a repeated completion did not archive her: %', r;
+  end if;
+  if before is null
+     or (select completed_at from course where id = '14200000-0000-4000-8000-0000000000c1') is distinct from before then
+    raise exception 'FAIL: archiving on a repeated call moved completed_at';
+  end if;
+  raise notice 'PASS: a stray draft does not leave the bride unarchivable';
+end $$;
+
+do $$
+declare
+  r record;
+  c uuid;
+begin
+  -- cancelled: her course completes and reopens; she stays cancelled throughout,
+  -- including on a repeated completion
+  for i in 1..2 loop
+    select * into r from complete_course('14200000-0000-4000-8000-0000000000c2');
+    if r.outcome <> 'completed' or r.bride_status is distinct from 'cancelled' then
+      raise exception 'FAIL: completing a cancelled bride''s course: %', r;
+    end if;
+  end loop;
+  select * into r from reopen_course('14200000-0000-4000-8000-0000000000c2');
+  if r.bride_status is distinct from 'cancelled'
+     or (select status from bride where id = '14100000-0000-4000-8000-0000000000c2') <> 'cancelled' then
+    raise exception 'FAIL: reopening changed a cancelled bride: %', r;
+  end if;
+
+  -- lead and paused are archived; both come back as active, by decision
+  foreach c in array array['14200000-0000-4000-8000-0000000000c3', '14200000-0000-4000-8000-0000000000c4']::uuid[] loop
+    select * into r from complete_course(c);
+    if r.bride_status is distinct from 'completed' then raise exception 'FAIL: not archived from lead/paused: %', r; end if;
+    select * into r from reopen_course(c);
+    if r.bride_status is distinct from 'active' then raise exception 'FAIL: reopen from lead/paused: %', r; end if;
+  end loop;
+  raise notice 'PASS: archived from lead, active or paused; a cancelled bride stays cancelled';
+end $$;
+
+do $$
+declare
+  r record;
+  c uuid;
+begin
+  -- a soft-deleted course, and a live course of a soft-deleted bride
+  foreach c in array array['14200000-0000-4000-8000-0000000000c5', '14200000-0000-4000-8000-0000000000c6']::uuid[] loop
+    begin
+      perform complete_course(c);
+      raise exception 'FAIL: completed %, whose course or bride is soft-deleted', c;
+    exception when no_data_found then null;
+    end;
+    begin
+      perform reopen_course(c);
+      raise exception 'FAIL: reopened %, whose course or bride is soft-deleted', c;
+    exception when no_data_found then null;
+    end;
+  end loop;
+
+  -- a soft-deleted sibling course is not an open one
+  select * into r from complete_course('14200000-0000-4000-8000-0000000000c7');
+  if r.bride_status is distinct from 'completed' then
+    raise exception 'FAIL: a soft-deleted course kept its bride out of the archive: %', r;
+  end if;
+  raise notice 'PASS: soft-deleted courses and brides are refused, and do not count as open';
+end $$;
+
+-- ---------- concurrency: the row locks ----------
+-- Two real backends, as in #37. In each case connection 1 holds an uncommitted
+-- change, connection 2 must WAIT for it, and must then act on what it
+-- committed. pg_blocking_pids() says whether it waited, so nothing here depends
+-- on timing. Each case needs a distinct lock:
+--   1. complete / complete        : the bride lock in complete_course
+--   2. reopen / complete          : the bride lock in reopen_course
+--   3. session insert / complete  : the course lock in complete_course
+reset role;
+insert into bride (id, tenant_id, first_name, status)
+select ('14100000-0000-4000-8000-0000000000e' || g)::uuid, '14000000-0000-4000-8000-0000000000a0', 'concurrent', 'active'
+from generate_series(1, 3) g;
+insert into course (id, tenant_id, bride_id, curriculum_snapshot, status, completed_at) values
+  ('14200000-0000-4000-8000-0000000000e1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e1', '{}', 'active',    null),
+  ('14200000-0000-4000-8000-0000000000f1', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e1', '{}', 'active',    null),
+  ('14200000-0000-4000-8000-0000000000e2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e2', '{}', 'completed', now()),
+  ('14200000-0000-4000-8000-0000000000f2', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e2', '{}', 'active',    null),
+  ('14200000-0000-4000-8000-0000000000f3', '14000000-0000-4000-8000-0000000000a0', '14100000-0000-4000-8000-0000000000e3', '{}', 'active',    null);
+
+create schema test14;
+create extension dblink schema test14;
+do $$
+declare
+  conninfo text := format('dbname=%s user=%s port=%s host=%s',
+                          current_database(), current_user, current_setting('port'),
+                          split_part(current_setting('unix_socket_directories'), ',', 1));
+  first_sql text[] := array[
+    'select 1 from public.complete_course(''14200000-0000-4000-8000-0000000000e1'')',
+    'select 1 from public.reopen_course(''14200000-0000-4000-8000-0000000000e2'')',
+    'insert into public.session (tenant_id, course_id, order_index) values '
+      || '(''14000000-0000-4000-8000-0000000000a0'', ''14200000-0000-4000-8000-0000000000f3'', 1) returning 1'];
+  expected text[] := array['completed/completed', 'completed/active', 'outstanding/active'];
+  c text; pid2 int; got text; waited boolean;
+begin
+  foreach c in array array['c14_1', 'c14_2'] loop
+    perform test14.dblink_connect(c, conninfo);
+    perform test14.dblink_exec(c, 'set role authenticated');
+    perform test14.dblink_exec(c, 'set request.jwt.claims = ''{"sub":"14000000-0000-4000-8000-0000000000a0"}''');
+  end loop;
+  select p into pid2 from test14.dblink('c14_2', 'select pg_backend_pid()') as t(p int);
+
+  for i in 1..3 loop
+    perform test14.dblink_exec('c14_1', 'begin');
+    perform * from test14.dblink('c14_1', first_sql[i]) as t(x int);
+    perform test14.dblink_send_query('c14_2', format(
+      'select outcome || ''/'' || bride_status from public.complete_course(''14200000-0000-4000-8000-0000000000f%s'')', i));
+    loop
+      waited := cardinality(pg_blocking_pids(pid2)) > 0;
+      exit when waited or test14.dblink_is_busy('c14_2') = 0;
+      perform pg_sleep(0.01);
+    end loop;
+    perform test14.dblink_exec('c14_1', 'commit');
+    select r into got from test14.dblink_get_result('c14_2') as t(r text);
+    perform * from test14.dblink_get_result('c14_2') as t(r text);  -- terminating empty set
+    if got is distinct from expected[i] or not waited then
+      raise exception 'FAIL: concurrency case %: got % (waited: %), expected % after waiting', i, got, waited, expected[i];
+    end if;
+  end loop;
+
+  perform test14.dblink_disconnect('c14_1');
+  perform test14.dblink_disconnect('c14_2');
+  raise notice 'PASS: complete_course waits for a concurrent complete, reopen or session insert, and sees its result';
+end $$;
+drop schema test14 cascade;
+
+-- ---------- atomicity: if the bride update fails, the course is not completed ----------
+reset role;
+create function pg_temp.reject_archive() returns trigger language plpgsql as
+  $t$ begin raise exception 'forced failure (#14)' using errcode = 'P0014'; end $t$;
+create trigger reject_archive before update on bride
+  for each row when (new.status = 'completed') execute function pg_temp.reject_archive();
+set role authenticated;
+do $$
+begin
+  begin
+    perform complete_course('14200000-0000-4000-8000-0000000000a2', 3);
+    raise exception 'FAIL: the forced bride failure did not reach the caller';
+  exception when sqlstate 'P0014' then null;
+  end;
+  if (select status from course where id = '14200000-0000-4000-8000-0000000000a2') <> 'active' then
+    raise exception 'FAIL: the course was completed without its bride';
+  end if;
+  raise notice 'PASS: course and bride complete together or not at all';
+end $$;
+reset role;
+drop trigger reject_archive on bride;
+
+-- ---------- grants, behaviourally ----------
+do $$
+declare rl text;
+begin
+  foreach rl in array array['anon', 'service_role'] loop
+    execute format('set local role %I', rl);
+    begin
+      perform public.complete_course('14200000-0000-4000-8000-0000000000a2', 3);
+      raise exception 'FAIL: % executed complete_course', rl;
+    exception when insufficient_privilege then null;
+    end;
+    begin
+      perform public.reopen_course('14200000-0000-4000-8000-0000000000a2');
+      raise exception 'FAIL: % executed reopen_course', rl;
+    exception when insufficient_privilege then null;
+    end;
+    reset role;
+  end loop;
+  raise notice 'PASS: anon and service_role are refused both functions';
+end $$;
+reset request.jwt.claims;
+-- =============================================================
+-- END #14
 -- =============================================================
 
 -- =============================================================

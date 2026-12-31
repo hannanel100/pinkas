@@ -115,7 +115,7 @@
 -- FOLLOW-UP (not in this migration — same gap, same fix):
 --   message_log.bride_id, message_log.session_id, message_log.template_id,
 --   material.course_id, material.curriculum_topic_id,
---   curriculum_topic.curriculum_id, course.curriculum_id.
+--   course.curriculum_id. (curriculum_topic.curriculum_id is done: 0008.)
 --   The SET NULL ones (message_log.session_id/template_id,
 --   material.curriculum_topic_id, course.curriculum_id) need the same
 --   column-list form used below for rescheduled_from_session_id.
