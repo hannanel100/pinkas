@@ -57,6 +57,10 @@ function sql(query: string): string {
 
 const A = randomUUID();
 const B = randomUUID();
+// Relative to today: a fixed date passes, and then no slot can be proposed.
+const daysFromNow = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+const WEDDING = daysFromNow(90);
+const DEADLINE = daysFromNow(90 - 14);
 const NOTE = `secret note ${randomUUID()}`;
 const templates = [{ name: "reminder", body: "שלום {{bride_name}}, נתראה ב-{{date}}" }];
 const curriculum = {
@@ -90,7 +94,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
 
   it("creates a bride, a course with a snapshot, and confirms a proposed schedule", async () => {
     as(A);
-    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: "2026-12-20" as never });
+    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: WEDDING as never });
     expect(bride.ok).toBe(true);
     brideA = (bride as { value: { id: string } }).value.id;
     expect(sql(`select phone from bride where id = '${brideA}'`)).toBe("+972547654321");
@@ -100,7 +104,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     expect(course.ok).toBe(true);
     courseA = (course as { value: { id: string } }).value.id;
     expect(sql(`select target_end_date || ' ' || agreed_price || ' ' || status || ' ' || jsonb_array_length(curriculum_snapshot->'topics') from course where id = '${courseA}'`))
-      .toBe("2026-12-06 2400.50 draft 3");
+      .toBe(`${DEADLINE} 2400.50 draft 3`);
 
     const proposal = await recomputeSchedule(courseA, { cadence: { kind: "perWeek", n: 1 } });
     expect(proposal.ok).toBe(true);
