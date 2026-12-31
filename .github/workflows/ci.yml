@@ -36,6 +36,32 @@ jobs:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/pinkas_test
         run: ./scripts/test-schema.sh "$DATABASE_URL"
 
+  # The data layer against real Postgres + PostgREST: other tenants are
+  # unreachable (invariant 1) and every read is logged (invariant 3), end to
+  # end. A separate job so that it runs beside the others, not after them.
+  integration:
+    name: Data-layer integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Credentials are generated per run; no repository secret is involved.
+      - name: Start Postgres and PostgREST from supabase/migrations
+        run: ./scripts/integration-stack.sh >> "$GITHUB_ENV"
+
+      # Fails on a skipped test as well as a failed one.
+      - name: Integration tests
+        run: pnpm run test:integration
+
   app:
     name: Lint, typecheck, unit tests, build
     runs-on: ubuntu-latest
