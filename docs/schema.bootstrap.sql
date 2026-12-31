@@ -39,7 +39,7 @@ alter default privileges in schema public
 
 -- Roles are cluster-wide, so a cluster reused across runs (or across the
 -- superuser and SCHEMA_TEST_AS_MIGRATOR modes) can carry memberships in
--- 0008's roles from an earlier run. 0008 refuses to adopt a portal role with
+-- portal_database_login's roles from an earlier run. portal_database_login refuses to adopt a portal role with
 -- a member other than the migration role or a superuser (security review of
 -- #61), so start every run from a fresh project's state: no members at all.
 select format('revoke %I from %I granted by %I cascade',

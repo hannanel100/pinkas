@@ -24,7 +24,7 @@ a testing concern end to end. Everything downstream of a green build is yours.
 ## The thing that makes this repo different
 
 **Invariant 5 is enforced inside the database, tripwired inside the codebase — and by nobody in a
-settings panel.** From migration 0008 the database enforces that `portal_reader` can call three
+settings panel.** From migration portal_database_login the database enforces that `portal_reader` can call three
 functions and nothing else, and that `service_role` holds nothing in `public` (ADR-0010) — that is
 the real control. From #60, lint adds a lexical tripwire under `app/`, `lib/` and `components/`
 only: there, naming `PORTAL_DATABASE_URL` anywhere but `lib/data/portal.ts`, or

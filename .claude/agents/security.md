@@ -42,7 +42,7 @@ not a finding.
   well-intentioned one ("exposing the topic list") — the correct answer is a new view.
 * No join, view, RPC, or API response reaches `session_record` from a portal path.
 
-**3. Portal credential and service-role containment** (invariant 5, ADR-0010, migration 0008)
+**3. Portal credential and service-role containment** (invariant 5, ADR-0010, migration portal_database_login)
 * `SUPABASE_SERVICE_ROLE_KEY` appears nowhere under `app/`, `lib/` or `components/` — no
   construction site, no env read, no fallback. Lint carries a lexical tripwire for this and for the
   next rule from #60; a tripwire is not proof, so grep regardless. `scripts/` (the staging harness, `auth.admin` only)

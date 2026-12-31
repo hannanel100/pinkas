@@ -13,7 +13,7 @@
  *                   JWT, runs the assertions with real JWTs, then deletes
  *                   everything it created except its access_log rows. The
  *                   service key is used for auth.admin (createUser /
- *                   deleteUser) ONLY: since migration 0008 (#53, ADR-0010)
+ *                   deleteUser) ONLY: since migration portal_database_login (#53, ADR-0010)
  *                   it holds no privilege in `public`, which this mode also
  *                   asserts. Writes data: staging only, never production.
  *   prod-anon-only  Read-only. Asserts the anon key without a JWT reads zero
@@ -33,7 +33,7 @@
  * quietly dropped:
  *   1. The information_schema check that the private fields (private_note,
  *      needs_review_note, covered_topic_ids) exist in exactly one relation.
- *      Since 0008 the portal views are not readable through PostgREST at all;
+ *      Since portal_database_login the portal views are not readable through PostgREST at all;
  *      portal_session_view's seven-column surface, and the portal_reader
  *      login's containment, are asserted live by scripts/verify-live-schema.sh
  *      step 4 over a direct database connection instead.
@@ -143,7 +143,7 @@ async function signIn(email, password) {
   return client;
 }
 
-// A PostgREST call refused by privilege. Since 0008 (#53) the service key
+// A PostgREST call refused by privilege. Since portal_database_login (#53) the service key
 // holds nothing in `public`, and the portal objects are reachable by the
 // portal_reader database login only — never through PostgREST.
 function refused(res) {
@@ -152,7 +152,7 @@ function refused(res) {
 
 async function fullSuite() {
   const serviceKey = required("LIVE_SUPABASE_SERVICE_ROLE_KEY");
-  // auth.admin ONLY (createUser / deleteUser). Since migration 0008 the
+  // auth.admin ONLY (createUser / deleteUser). Since migration portal_database_login the
   // service key holds no privilege in `public`, so it cannot seed; each
   // tenant seeds its own rows through its own JWT, under the same grants and
   // policies the product uses.
@@ -257,7 +257,7 @@ async function fullSuite() {
       if (error) throw new Error(`seed session_record ${who}: ${error.code ?? ""} ${error.message}`);
     }
 
-    console.log("\n== the service key holds nothing in public (0008, ADR-0010) ==");
+    console.log("\n== the service key holds nothing in public (portal_database_login, ADR-0010) ==");
     for (const rel of ["bride", "course", "session", "session_record", "payment", "access_log", "portal_session_view", "instructor"]) {
       const res = await admin.from(rel).select("*").limit(1);
       check(
@@ -324,9 +324,9 @@ async function fullSuite() {
       check(!error && data?.length === 6, "v_course_risk respects caller RLS (security_invoker)", error?.message ?? `got ${data?.length}`);
     }
     {
-      // 0008: the portal views have no direct reader but portal_owner.
+      // portal_database_login: the portal views have no direct reader but portal_owner.
       const res = await a.from("portal_session_view").select("id").eq("bride_id", ids.brideB);
-      check(refused(res) && res.error.code === "42501", "portal_session_view is refused to an instructor JWT (0008)", res.error ? `${res.error.code}` : `read ${res.data?.length} row(s)`);
+      check(refused(res) && res.error.code === "42501", "portal_session_view is refused to an instructor JWT (portal_database_login)", res.error ? `${res.error.code}` : `read ${res.data?.length} row(s)`);
     }
     {
       const { error } = await a.from("bride").insert({ tenant_id: B, first_name: "Injected" });

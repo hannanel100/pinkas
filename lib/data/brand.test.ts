@@ -63,6 +63,8 @@ const EXPECTED: Readonly<Record<string, string>> = {
   "courses.createCourse": "mutation course per-bride",
   "courses.recomputeSchedule": "read schedule per-bride",
   "courses.confirmSchedule": "mutation schedule per-bride",
+  "courses.completeCourse": "mutation course per-bride",
+  "courses.reopenCourse": "mutation course per-bride",
   "payments.recordPayment": "mutation payment per-bride",
   "payments.getFinances": "read payment per-bride",
   "payments.getCoursePayments": "read payment per-bride",
@@ -73,6 +75,14 @@ const EXPECTED: Readonly<Record<string, string>> = {
   "records.upsertSessionRecord": "mutation session_record per-bride",
   "today.getTodayScreen": "read today_screen database",
   "instructor.bootstrapInstructor": "mutation instructor none",
+  "curricula.listCurricula": "read curriculum none",
+  "curricula.getCurriculum": "read curriculum none",
+  "curricula.createCurriculum": "mutation curriculum none",
+  "curricula.duplicateCurriculum": "mutation curriculum none",
+  "curricula.archiveCurriculum": "mutation curriculum none",
+  "curricula.addTopic": "mutation curriculum none",
+  "curricula.updateTopic": "mutation curriculum none",
+  "curricula.reorderTopics": "mutation curriculum none",
 };
 
 const modules = readdirSync(DIR)

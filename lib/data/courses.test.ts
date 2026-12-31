@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { confirmSchedule, createCourse, recomputeSchedule, type NewCourse } from "./courses";
+import {
+  completeCourse,
+  confirmSchedule,
+  createCourse,
+  recomputeSchedule,
+  reopenCourse,
+  type NewCourse,
+} from "./courses";
 import { FakeClient, TENANT, UUID_RE, hasOp, opsOf } from "./testing/fake-client";
 
 const state = vi.hoisted(() => ({ client: undefined as unknown }));
@@ -177,6 +184,80 @@ describe("confirmSchedule", () => {
     await expect(confirmSchedule({ courseId: COURSE, time: "6pm", slots: [] })).resolves.toStrictEqual({ ok: false });
     fake.respond("course", { data: courseRow([], "completed") });
     await expect(confirmSchedule({ courseId: COURSE, time: "18:00", slots: [] })).resolves.toStrictEqual({ ok: false });
+    expect(fake.accessLogRows).toHaveLength(0);
+  });
+});
+
+const completion = (over: Record<string, unknown> = {}) => ({
+  course_id: COURSE, bride_id: BRIDE, outcome: "completed", outstanding_sessions: 0, bride_status: "completed", ...over,
+});
+
+describe("completeCourse", () => {
+  it("is one RPC, acknowledges nothing by default, and logs the bride", async () => {
+    fake.respondRpc("complete_course", { data: [completion()] });
+    await expect(completeCourse(COURSE)).resolves.toEqual({
+      ok: true,
+      value: { courseId: COURSE, brideArchived: true, outstandingSessions: 0 },
+    });
+    expect(fake.dataQueries).toHaveLength(0);
+    expect(fake.rpcs).toEqual([
+      { name: "complete_course", args: { p_course_id: COURSE, p_acknowledged_outstanding: 0 } },
+    ]);
+    expect(fake.accessLogRows).toEqual([
+      expect.objectContaining({ tenant_id: TENANT, bride_id: BRIDE, resource: "course", action: "update" }),
+    ]);
+  });
+
+  it("refuses with the outstanding count, and logs that it was disclosed", async () => {
+    fake.respondRpc("complete_course", {
+      data: [completion({ outcome: "outstanding", outstanding_sessions: 3, bride_status: "active" })],
+    });
+    await expect(completeCourse(COURSE)).resolves.toStrictEqual({ ok: false, outstandingSessions: 3 });
+    expect(fake.accessLogRows).toEqual([expect.objectContaining({ bride_id: BRIDE })]);
+  });
+
+  it("passes the acknowledged count, and says when she is still being taught", async () => {
+    fake.respondRpc("complete_course", { data: [completion({ outstanding_sessions: 3, bride_status: "active" })] });
+    await expect(completeCourse(COURSE, { acknowledgedOutstanding: 3 })).resolves.toEqual({
+      ok: true,
+      value: { courseId: COURSE, brideArchived: false, outstandingSessions: 3 },
+    });
+    expect(fake.rpcs[0]!.args.p_acknowledged_outstanding).toBe(3);
+  });
+
+  it("is a bare { ok: false } for a course that is not hers, and for bad input", async () => {
+    fake.respondRpc("complete_course", { error: { code: "P0002" } });
+    await expect(completeCourse(COURSE)).resolves.toStrictEqual({ ok: false });
+    await expect(completeCourse("nope")).resolves.toStrictEqual({ ok: false });
+    for (const n of [-1, 1.5, Number.NaN, "3"]) {
+      await expect(completeCourse(COURSE, { acknowledgedOutstanding: n as never })).resolves.toStrictEqual({ ok: false });
+    }
+    expect(fake.rpcs).toHaveLength(1);
+    expect(fake.accessLogRows).toHaveLength(0);
+  });
+
+  it("throws on any other database error, and when the log cannot be written", async () => {
+    fake.respondRpc("complete_course", { error: { code: "42501" } });
+    await expect(completeCourse(COURSE)).rejects.toThrow("rpc.complete_course failed (42501).");
+    fake.respondRpc("complete_course", { data: [completion()] });
+    fake.respond("access_log", { error: { code: "42501" } });
+    await expect(completeCourse(COURSE)).rejects.toThrow("access_log.insert");
+  });
+});
+
+describe("reopenCourse", () => {
+  it("is one RPC and logs the bride", async () => {
+    fake.respondRpc("reopen_course", { data: [{ course_id: COURSE, bride_id: BRIDE, bride_status: "active" }] });
+    await expect(reopenCourse(COURSE)).resolves.toEqual({ ok: true, value: { courseId: COURSE } });
+    expect(fake.rpcs).toEqual([{ name: "reopen_course", args: { p_course_id: COURSE } }]);
+    expect(fake.accessLogRows).toEqual([
+      expect.objectContaining({ bride_id: BRIDE, resource: "course", action: "update" }),
+    ]);
+  });
+
+  it("is a bare { ok: false } for a course that is not hers", async () => {
+    fake.respondRpc("reopen_course", { error: { code: "P0002" } });
+    await expect(reopenCourse(COURSE)).resolves.toStrictEqual({ ok: false });
     expect(fake.accessLogRows).toHaveLength(0);
   });
 });

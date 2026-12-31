@@ -144,7 +144,7 @@ Per migration:
    ```
    The harness seeds through each throwaway tenant's own JWT and uses the
    service key only for `auth.admin` (creating and deleting the two users):
-   since `0008` the service key holds nothing in `public`. It deletes
+   since `portal_database_login` the service key holds nothing in `public`. It deletes
    everything it seeded **except its `access_log` rows** — nobody can delete
    from the audit log, by design. It prints the throwaway tenant ids and the
    run's `request_id` so those rows can be recognised. Staging holds fake
@@ -163,7 +163,7 @@ Per migration:
    the platform or `PUBLIC`, and every role that is a member of the migration
    role (the Supabase CLI's `cli_login_*` logins are expected there).
 
-   **Before pushing `0008`**, run as the migration role (the header of `0008`
+   **Before pushing `portal_database_login`**, run as the migration role (the header of `portal_database_login`
    explains each):
    ```sql
    select rolname from pg_roles where rolname in ('portal_owner', 'portal_reader');  -- expect 0 rows
@@ -171,7 +171,7 @@ Per migration:
    select has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION'); -- expect t
    ```
    If the first returns a row — for example a throwaway login left from #56's
-   Supavisor check — drop that role first. `0008` refuses a pre-existing role
+   Supavisor check — drop that role first. `portal_database_login` refuses a pre-existing role
    that has a login, a member, a grant or settings of its own.
 
    **Before pushing `0006`** (and any migration that creates a role or hands
@@ -215,7 +215,7 @@ of current behaviour is `docs/schema.test.sql`.
 ## Grants: closed by default (decided under #31)
 
 From `0005` on, objects a migration creates in `public` arrive with **no**
-privileges for `anon`, `authenticated` or `PUBLIC`; from `0008`
+privileges for `anon`, `authenticated` or `PUBLIC`; from `portal_database_login`
 ([ADR-0010](../adr/0010-portal-database-login.md)) none for `service_role`
 either. Every migration grants explicitly, next to the `CREATE`, exactly what
 its access path needs, and to no one else:
@@ -232,7 +232,7 @@ its access path needs, and to no one else:
 
 The platform's default privileges would grant `EXECUTE` on every new function
 to `anon`, `authenticated` and `service_role`; `0005` removed those defaults
-for `anon`, `authenticated` and `PUBLIC`, and `0008` for `service_role`, so a
+for `anon`, `authenticated` and `PUBLIC`, and `portal_database_login` (#53) for `service_role`, so a
 new function is executable by its owner alone until a migration grants it.
 Grant explicitly; a defensive `revoke` next to the grant is welcome but no
 longer load-bearing. Every `SECURITY DEFINER` function sets
@@ -297,7 +297,7 @@ alter role portal_reader nologin;
 select pg_terminate_backend(pid) from pg_stat_activity where usename = 'portal_reader';
 alter role portal_reader reset all;
 alter role portal_reader in database postgres reset all;  -- "reset all" alone does not reach these
-alter role portal_reader connection limit 20;             -- restore what 0008 sets
+alter role portal_reader connection limit 20;             -- restore what portal_database_login sets
 alter role portal_reader set statement_timeout = '2s';
 \password portal_reader
 alter role portal_reader login;

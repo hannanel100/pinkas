@@ -1,5 +1,5 @@
 -- =============================================================
--- 0008 — containment: the portal gets its own database login, and
+-- 0011 portal_database_login — containment: the portal gets its own database login, and
 --        service_role loses every privilege in `public`
 -- Issue #53. Decision: ADR-0010 (settled in the #53 design challenge).
 -- Relates to SDD §2.3, §6.2, §13, §16.2; ADR-0002, ADR-0003, ADR-0005,

@@ -5,7 +5,7 @@
 #   3. the linked project's schema matches the local migrations exactly,
 #      apart from a short, documented allowlist of platform-owned objects
 #      (requires Docker for the CLI's shadow database);
-#   4. the containment of migration 0008 / ADR-0010 holds on the live
+#   4. the containment of migration portal_database_login / ADR-0010 holds on the live
 #      project: service_role holds nothing in `public`, portal_reader holds
 #      EXECUTE on the three portal_* functions and nothing else anywhere,
 #      portal_owner holds only what those functions read, no default
@@ -228,7 +228,7 @@ fi
 fi  # docker available
 
 echo
-echo "== 4/4 containment on the live project (0008, ADR-0010) =="
+echo "== 4/4 containment on the live project (portal_database_login, ADR-0010) =="
 if [[ -z "${LIVE_DB_URL:-}" || -z "${LIVE_PORTAL_DB_URL:-}" ]]; then
   echo "PARTIAL: LIVE_DB_URL and LIVE_PORTAL_DB_URL must both be exported for" >&2
   echo "step 4. Containment was NOT verified on the live project." >&2
@@ -299,7 +299,7 @@ declare
     'course.id','course.bride_id','course.deleted_at'];
 begin
   if owner_oid is null or reader_oid is null then
-    raise exception 'portal_owner / portal_reader missing (is 0008 applied?)';
+    raise exception 'portal_owner / portal_reader missing (is portal_database_login applied?)';
   end if;
 
   -- the roles
@@ -313,7 +313,7 @@ begin
       bad := bad || format('%s is a member of another role', r.rolname);
     end if;
   end loop;
-  -- Role settings and limits: exactly what 0008 sets. portal_reader can change
+  -- Role settings and limits: exactly what portal_database_login sets. portal_reader can change
   -- its own defaults (and password), and those outlive a password rotation, so
   -- a leftover here means a rotation skipped its reset (docs/runbooks/migrations.md,
   -- "Rotating the portal_reader password").
@@ -377,7 +377,7 @@ begin
   end loop;
 
   -- portal_owner in public: every column of every relation, every column
-  -- privilege, compared with exactly what 0008 grants. Effective privileges, so
+  -- privilege, compared with exactly what portal_database_login grants. Effective privileges, so
   -- a table-level grant, a column grant, PUBLIC and ownership all count.
   for r in
     select x.relname, x.priv, x.has, string_agg(x.attname, ', ' order by x.attnum) as cols

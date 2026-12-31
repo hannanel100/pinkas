@@ -22,6 +22,7 @@ pnpm dev                     # http://localhost:3000/today
 | `pnpm test` | Vitest, over the pure engines |
 | `pnpm test:e2e` | Playwright, RTL at 375px |
 | `pnpm test:schema` | the isolation suite against a real Postgres |
+| `pnpm test:integration` | `lib/data/` against real Postgres + PostgREST; start them with `scripts/integration-stack.sh`. A skipped test is a failure |
 
 ### Lint is where the invariants live
 
@@ -31,7 +32,7 @@ CLAUDE.md's invariants are enforced in `eslint.config.mjs`, so breaking one is a
 |---|---|
 | 3 — `lib/data/` is the only door to the database | `@supabase/*` importable only inside `lib/supabase/`, and `lib/supabase/user` only from `lib/data/context.ts`; `import()` takes a plain string literal, because a computed specifier cannot be checked |
 | 4 — `lib/domain/` is pure | no I/O or framework imports; `new Date()` and `Date.now()` banned |
-| 5 — service-role key is confined | importable only from `lib/data/portal.ts`; portal and instructor code cannot reach each other. Every module the portal may import is itself an import allowlist, so a re-export cannot reopen the boundary. **Changes with migration 0008 ([ADR-0010](docs/adr/0010-portal-database-login.md)):** `PORTAL_DATABASE_URL` read only in `lib/data/portal.ts`, and `SUPABASE_SERVICE_ROLE_KEY` banned anywhere under `app/`, `lib/` and `components/` |
+| 5 — service-role key is confined | importable only from `lib/data/portal.ts`; portal and instructor code cannot reach each other. Every module the portal may import is itself an import allowlist, so a re-export cannot reopen the boundary. **Not in force yet; changes with the `portal_database_login` migration (#53), [ADR-0010](docs/adr/0010-portal-database-login.md):** `PORTAL_DATABASE_URL` read only in `lib/data/portal.ts`, and `SUPABASE_SERVICE_ROLE_KEY` banned anywhere under `app/`, `lib/` and `components/` |
 | 7 — colour means risk, and nothing else | raw hex banned under `app/`+`components/`; `risk-*` tokens only in `components/risk/` |
 | 8 — RTL is the only direction | physical utilities (`ml-*`, `pl-*`, `left-*`) and physical CSS properties banned |
 

@@ -134,7 +134,7 @@ if [[ "${SCHEMA_TEST_AS_MIGRATOR:-0}" == "1" ]]; then
   echo "migration role: pinkas_migrator (non-superuser, SCHEMA_TEST_AS_MIGRATOR=1)"
   psql_args+=(-f docs/schema.bootstrap.migrator.sql)
 fi
-# Non-vacuity guard (#53). From 0008 on, the migrations revoke every default
+# Non-vacuity guard (#53). From portal_database_login on, the migrations revoke every default
 # privilege the bootstrap emulates, so nothing in the finished database shows
 # whether the emulation ever ran — and without it, "a new table grants
 # nothing to service_role / anon / authenticated" would pass on any plain
