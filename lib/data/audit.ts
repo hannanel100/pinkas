@@ -34,7 +34,7 @@ import { parseUuid, type Uuid } from "./internal/ids";
  * row's `actor_id` is the tenant (mirrors `access_log_instructor_actor_ck`,
  * migration 0006); a support row's is the engineer from `impersonated_by`.
  *
- * ── Migration 0009 (#53) ───────────────────────────────────────────────────
+ * ── #53's access-log migration ───────────────────────────────────────────────────
  *
  * #53 revokes `INSERT on access_log` from `authenticated` and adds a definer
  * `log_access(bride_ids uuid[], action, resource, request_id uuid)` that takes
@@ -43,7 +43,7 @@ import { parseUuid, type Uuid } from "./internal/ids";
  *     db.rpc("log_access", { bride_ids, action, resource, request_id })
  *
  * — the argument shape is already exactly that, and nothing else in this
- * layer touches `access_log`. Do not depend on 0009 existing until it does.
+ * layer touches `access_log`. Do not depend on that migration until it exists.
  */
 
 export const ACCESS_ACTIONS = ["read", "create", "update"] as const;
@@ -160,7 +160,7 @@ function validate(event: AccessEvent): AccessEvent {
 
 /**
  * The single place a row reaches `access_log`. Swap for `rpc("log_access", …)`
- * when migration 0009 lands (see the module header). `grantId` has no column
+ * when #53's access-log migration lands (see the module header). `grantId` has no column
  * yet — recorded as a decision for `database`, not silently dropped into a
  * free-text field.
  */
