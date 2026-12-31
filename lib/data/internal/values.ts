@@ -107,7 +107,8 @@ export function enumField<const T extends string>(
  * Money is `numeric(10,2)` with an explicit currency, never a float (SDD §3.1).
  * PostgREST would serialise `numeric` as a JSON number, so every money column
  * is selected with a `::text` cast and travels as a decimal string from the
- * database to the renderer. No arithmetic is done on it in this layer.
+ * database to the renderer. Arithmetic
+ * on it happens in `balance.ts` only, on `bigint` hundredths.
  */
 export type Money = { readonly amount: string; readonly currency: string };
 
