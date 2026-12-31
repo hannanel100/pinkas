@@ -23,6 +23,6 @@ export default defineConfig({
     // The UI primitives are server components, so their tests render to static
     // markup with react-dom/server and need no DOM either.
     environment: "node",
-    include: ["lib/**/*.test.ts", "components/**/*.test.{ts,tsx}"],
+    include: ["lib/**/*.test.ts", "components/**/*.test.{ts,tsx}", "app/**/*.test.ts"],
   },
 });

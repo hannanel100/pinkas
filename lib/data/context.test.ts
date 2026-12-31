@@ -196,7 +196,7 @@ describe("defineRead — none and database", () => {
     },
   );
 
-  it("'none' is refused for any resource but instructor — the #60 review's probe throws", () => {
+  it("'none' is refused for any resource that can disclose a bride — the #60 review's probe throws", () => {
     // The reviewer's probe, verbatim in shape: an unlogged "none" read of bride.
     expect(() =>
       defineRead({ resource: "bride", subjects: "none" }, async (ctx) =>
