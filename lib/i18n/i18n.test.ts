@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseCalendarDate } from "@/lib/domain/hebrew-calendar";
+import { dayOfWeek, parseCalendarDate, toHebrewDate } from "@/lib/domain/hebrew-calendar";
 import type { RiskAssessment } from "@/lib/domain/risk";
 
 import {
@@ -9,6 +9,7 @@ import {
   formatDate,
   formatDayMonth,
   formatFraction,
+  formatMoney,
   formatShekels,
   metric,
   t,
@@ -115,6 +116,45 @@ describe("the §8.5 empty state", () => {
   it("stays one sentence for one session and for none", () => {
     expect(t.today.allClear(1)).toBe("הכל בזמן. מפגש אחד היום.");
     expect(t.today.allClear(0)).toBe("הכל בזמן. אין מפגשים היום.");
+  });
+});
+
+describe("the Today date line", () => {
+  const line = (iso: string) => {
+    const date = parseCalendarDate(iso);
+    return t.today.dateLine(dayOfWeek(date), toHebrewDate(date));
+  };
+
+  it.each([
+    ["2026-08-05", "יום ד׳ · כ״ב באב"],
+    ["2026-10-04", "יום א׳ · כ״ג בתשרי"],
+    ["2026-07-15", "יום ד׳ · א׳ באב"],
+    ["2026-07-29", "יום ד׳ · ט״ו באב"],
+    ["2026-07-30", "יום ה׳ · ט״ז באב"],
+    ["2026-08-13", "יום ה׳ · ל׳ באב"],
+    ["2026-08-15", "שבת · ב׳ באלול"],
+    ["2026-03-03", "יום ג׳ · י״ד באדר"], // Purim, a common year
+    ["2027-03-01", "יום ב׳ · כ״ב באדר א׳"], // a leap year has two
+    ["2027-03-23", "יום ג׳ · י״ד באדר ב׳"], // Purim, a leap year
+  ])("%s → %s", (iso, expected) => {
+    expect(line(iso)).toBe(expected);
+  });
+});
+
+describe("Today's money copy", () => {
+  it("counts brides, and says when nothing is open", () => {
+    expect(t.today.openPayments(3)).toBe("3 כלות · תשלום פתוח"); // plate 01
+    expect(t.today.openPayments(1)).toBe("כלה אחת · תשלום פתוח");
+    expect(t.today.openPayments(0)).toBe("אין תשלומים פתוחים");
+  });
+
+  it("formats a decimal string in its own currency, symbol first", () => {
+    expect(formatMoney({ amount: "2400.00", currency: "ILS" })).toBe("₪2,400");
+    expect(formatMoney({ amount: "350.50", currency: "ILS" })).toBe("₪350.50");
+    expect(formatMoney({ amount: "9999999999.99", currency: "ILS" })).toBe("₪9,999,999,999.99");
+    expect(formatMoney({ amount: "2400.00", currency: "USD" })).toBe("$2,400");
+    expect(formatMoney({ amount: "350.50", currency: "EUR" })).toBe("€350.50");
+    expect(() => formatMoney({ amount: "x", currency: "ILS" })).toThrow(RangeError);
   });
 });
 

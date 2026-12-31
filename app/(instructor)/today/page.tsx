@@ -1,11 +1,22 @@
+import { TodayScreen } from "@/components/today";
+import { getTodayScreen } from "@/lib/data/today";
+
 /**
- * Plate 01 — Today. SDD §12.1. Risk first, then today's sessions, then money; the order is the design argument. Server-rendered from one aggregated query, <=150 KB JS gzipped (§18.1).
+ * Plate 01 — Today. SDD §12.1.
  *
- * Scaffold placeholder — owned by `frontend`. Renders no product copy on
- * purpose: Hebrew strings belong in the translation layer (SDD §11), which is
- * ticketed. This file exists so the route, the RTL shell and the JS budget
- * check are real from the first commit.
+ * `getTodayScreen` is the only data call on this route (invariant 10). If the
+ * screen needs something it does not return, change that query; do not add a
+ * second one here.
+ *
+ * There is no sign-in yet (#10). Without a session the call throws before it
+ * reaches the database, and `error.tsx` renders: no data, no redirect to a
+ * page that does not exist. #10 decides where an unauthenticated visit goes.
  */
-export default function TodayPage() {
-  return <main className="p-4">Today</main>;
+
+// Per request, never prerendered: it is one instructor's data, and the build
+// has neither a session nor a database.
+export const dynamic = "force-dynamic";
+
+export default async function TodayPage() {
+  return <TodayScreen data={await getTodayScreen()} />;
 }

@@ -1,5 +1,7 @@
+import type { HebrewDate } from "@/lib/domain/hebrew-calendar";
 import type { RiskAssessment } from "@/lib/domain/risk";
 
+import { hebrewDayAndMonth, hebrewWeekday } from "./hebrew-date";
 import type { Phrase } from "./phrase";
 import { countPhrase, countText, type CountForms } from "./plural";
 
@@ -29,6 +31,11 @@ const DAYS: CountForms = {
 const SESSIONS: CountForms = {
   one: "מפגש אחד",
   few: "{n} מפגשים",
+};
+
+const BRIDES: CountForms = {
+  one: "כלה אחת",
+  few: "{n} כלות",
 };
 
 /* ── Risk sentences (§8.3) ──────────────────────────────────────────────── */
@@ -106,6 +113,37 @@ export const he = {
       sessionsToday === 0
         ? "הכל בזמן. אין מפגשים היום."
         : `הכל בזמן. ${countText(sessionsToday, SESSIONS)} היום.`,
+    /** "יום א׳ · כ״ב באב" — the line under the title (plate 01). */
+    dateLine: (dayOfWeek: number, date: HebrewDate): string =>
+      `${hebrewWeekday(dayOfWeek)} · ${hebrewDayAndMonth(date)}`,
+    /** Section label above today's sessions. */
+    sessionsLabel: "מפגשים היום",
+    /** Said only when the risk block did not already say it (see `allClear`). */
+    noSessions: "אין מפגשים היום.",
+    /** "מפגש 3" — which session of her course this is. */
+    sessionNumber: (orderIndex: number): string => `מפגש ${orderIndex}`,
+    /** A session already marked done. The fact only; nothing about how it went. */
+    sessionDone: "התקיים",
+    /** Heading of the money block. Read by screen readers; not drawn on the plate. */
+    paymentsLabel: "תשלומים פתוחים",
+    /** "3 כלות · תשלום פתוח" — under the sum. */
+    openPayments: (brideCount: number): string =>
+      brideCount === 0
+        ? "אין תשלומים פתוחים"
+        : `${countText(brideCount, BRIDES)} · תשלום פתוח`,
+    /** Payments the sum could not include, because no exchange rate is stored. */
+    otherCurrencyPayments: (count: number): string =>
+      count === 1
+        ? "תשלום אחד במטבע אחר לא נכלל בסכום"
+        : `${count} תשלומים במטבע אחר לא נכללו בסכום`,
+    /** The tap that opens the payment detail. */
+    paymentsDetail: "פירוט",
+    /**
+     * The screen could not be loaded. It has to say the check did not happen:
+     * an empty page would read as "nothing is at risk" (§8.5).
+     */
+    loadFailed: "המסך לא נטען, ולכן לא נבדק מי דורשת תשומת לב.",
+    retry: "לנסות שוב",
   },
 } as const;
 

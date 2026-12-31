@@ -23,12 +23,12 @@ export function RiskCountdown({
   const tone = TONE[assessment.level];
   return (
     <div className="grid justify-items-end gap-0.5 text-end">
-      <p className={`border px-2 py-[3px] text-[11px] ${tone.chip}`}>
+      <p className={`border px-2 py-[3px] text-[0.6875rem] ${tone.chip}`}>
         <span className="sr-only">{t.risk.daysToDeadline} </span>
         <DayCount days={assessment.daysToDeadline} />
       </p>
       {assessment.level === "none" ? null : (
-        <p className="text-graphite text-[11.5px]">{t.risk.reason(assessment)}</p>
+        <p className="text-graphite text-[0.71875rem]">{t.risk.reason(assessment)}</p>
       )}
     </div>
   );

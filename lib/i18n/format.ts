@@ -55,6 +55,25 @@ export function formatShekels(amount: number): string {
   return `${sign}₪${digits}`;
 }
 
+/**
+ * A decimal string and its ISO-4217 code, as `lib/data/` hands money over:
+ * `₪2,400`, `$350.50`. Same layout as {@link formatShekels}. The largest sum
+ * the schema can produce, `numeric(12,2)`, is exact in a double.
+ */
+export function formatMoney(money: { readonly amount: string; readonly currency: string }): string {
+  const amount = Number(money.amount);
+  if (!Number.isFinite(amount)) throw new RangeError("Not a decimal amount.");
+  if (money.currency === "ILS") return formatShekels(amount);
+  const digits = Number.isInteger(amount) ? 0 : 2;
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: money.currency,
+    currencyDisplay: "narrowSymbol",
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(amount);
+}
+
 /** `4 / 8` — a progress fraction (§10.3). */
 export function formatFraction(done: number, total: number): string {
   return `${done} / ${total}`;

@@ -14,6 +14,7 @@ export {
   formatDate,
   formatDayMonth,
   formatFraction,
+  formatMoney,
   formatShekels,
 } from "./format";
 export { fill, isMetric, metric, toText, type MetricSegment, type Phrase, type Segment } from "./phrase";

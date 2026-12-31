@@ -22,7 +22,7 @@ export function SectionLabel({
   return (
     <h2
       id={id}
-      className="text-graphite mb-2 flex items-center justify-between text-[11px] font-normal tracking-[0.1em]"
+      className="text-graphite mb-2 flex items-center justify-between text-[0.6875rem] font-normal tracking-[0.1em]"
     >
       <span>{label}</span>
       {count === undefined ? null : <Metric>{count}</Metric>}

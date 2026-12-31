@@ -30,22 +30,24 @@ export function RiskRow({ name, assessment, href }: RiskRowProps) {
     <li
       className={`border-wire relative mb-[7px] flex items-center justify-between gap-2 border border-s-4 px-[11px] py-[9px] ${tone.edge}`}
     >
-      <div className="min-w-0">
+      <div className="min-w-0 wrap-anywhere">
         <p className="text-sm font-semibold">
           {href ? (
             // Stretched link: the whole row is the tap target on a 375px screen.
-            <Link href={href} className="after:absolute after:inset-0">
+            // No prefetch: Today lists many brides, and one background request
+            // per row is a cost on cellular for cards she mostly will not open.
+            <Link href={href} prefetch={false} className="after:absolute after:inset-0">
               {name}
             </Link>
           ) : (
             name
           )}
         </p>
-        <p className="text-graphite mt-px text-[11.5px]">
+        <p className="text-graphite mt-px text-[0.71875rem]">
           {t.risk.reason(assessment)}
         </p>
       </div>
-      <p className={`shrink-0 text-[11px] ${tone.text}`}>
+      <p className={`shrink-0 text-[0.6875rem] ${tone.text}`}>
         <span className="sr-only">{t.risk.daysToDeadline} </span>
         <DayCount days={assessment.daysToDeadline} />
       </p>
