@@ -8,7 +8,7 @@
 #   ./scripts/integration-stack.sh >> "$GITHUB_ENV"                      # CI
 #   ./scripts/integration-stack.sh > /tmp/it.env                         # local
 #   (set -a; . /tmp/it.env; pnpm run test:integration)
-#   docker rm -f pinkas-it-pg pinkas-it-rest; docker network rm pinkas-it
+#   docker rm -fv pinkas-it-pg pinkas-it-rest; docker network rm pinkas-it
 #
 # PINKAS_IT_NAME overrides the `pinkas-it` prefix, to run two side by side.
 #
