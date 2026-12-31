@@ -86,7 +86,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
 
   it("creates a bride, a course with a snapshot, and confirms a proposed schedule", async () => {
     as(A);
-    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: "2026-12-20" as never });
+    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: "2036-12-20" as never });
     expect(bride.ok).toBe(true);
     brideA = (bride as { value: { id: string } }).value.id;
     expect(sql(`select phone from bride where id = '${brideA}'`)).toBe("+972547654321");
@@ -96,7 +96,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     expect(course.ok).toBe(true);
     courseA = (course as { value: { id: string } }).value.id;
     expect(sql(`select target_end_date || ' ' || agreed_price || ' ' || status || ' ' || jsonb_array_length(curriculum_snapshot->'topics') from course where id = '${courseA}'`))
-      .toBe("2026-12-06 2400.50 draft 3");
+      .toBe("2036-12-06 2400.50 draft 3");
 
     const proposal = await recomputeSchedule(courseA, { cadence: { kind: "perWeek", n: 1 } });
     expect(proposal.ok).toBe(true);
@@ -148,12 +148,12 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     as(A);
     const s = sessions[1]!.id;
     await expect(cancel(s)).resolves.toMatchObject({ ok: true });
-    const r = await reschedule(s, { date: "2026-11-30" as never, time: "10:15" });
+    const r = await reschedule(s, { date: "2036-11-30" as never, time: "10:15" });
     expect(r.ok).toBe(true);
     expect(sql(`select status from session where id = '${s}'`)).toBe("cancelled");
     expect(
       sql(`select to_char(scheduled_at at time zone 'Asia/Jerusalem', 'YYYY-MM-DD HH24:MI') || ' ' || is_pinned from session where rescheduled_from_session_id = '${s}'`),
-    ).toBe("2026-11-30 10:15 true");
+    ).toBe("2036-11-30 10:15 true");
   });
 
   it("Today is one RPC whose log rows are written in-database", async () => {
@@ -178,7 +178,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
       upsertSessionRecord({ sessionId: sessions[2]!.id, coveredTopicIds: [], privateNote: "x", needsReviewNote: null }),
     ).resolves.toStrictEqual({ ok: false });
     await expect(
-      confirmSchedule({ courseId: courseA, slots: [{ orderIndex: 3, date: "2026-11-01" as never }], time: "09:00" }),
+      confirmSchedule({ courseId: courseA, slots: [{ orderIndex: 3, date: "2036-11-01" as never }], time: "09:00" }),
     ).resolves.toStrictEqual({ ok: false });
     await expect(completeCourse(courseA, { acknowledgedOutstanding: 1000 })).resolves.toStrictEqual({ ok: false });
     await expect(reopenCourse(courseA)).resolves.toStrictEqual({ ok: false });
