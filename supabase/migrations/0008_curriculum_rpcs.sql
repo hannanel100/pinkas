@@ -60,8 +60,9 @@
 --   checks the result at commit. Soft-deleted topics still occupy positions
 --   (the constraint is not partial), so the same statement places them after
 --   the live ones; otherwise a reorder could collide with a topic nobody can
---   see. FOR UPDATE on the curriculum row serialises reorder and add, so the
---   list is checked against the set it is applied to.
+--   see. FOR UPDATE on the curriculum row serialises reorder, add and edit: the
+--   list is checked against the set it is applied to, and an edit cannot
+--   deadlock with a reorder.
 --
 -- DUPLICATE
 --
@@ -278,17 +279,25 @@ begin
     raise exception 'update_curriculum_topic: title is required' using errcode = '22023';
   end if;
 
+  -- The curriculum row first, as add and reorder do: locking a topic while a
+  -- reorder holds the others can deadlock (40P01).
+  perform 1 from public.curriculum c
+   where c.id = (select t.curriculum_id from public.curriculum_topic t
+                  where t.id = p_topic_id and t.tenant_id = v_uid and t.deleted_at is null)
+     and c.tenant_id = v_uid and c.deleted_at is null
+     for update;
+  if not found then
+    raise exception 'update_curriculum_topic: not found' using errcode = 'P0002';
+  end if;
+
+  -- Re-checked: the topic may have been deleted while this waited.
   update public.curriculum_topic t
      set title = btrim(p_title),
          description = p_description,
          estimated_minutes = p_estimated_minutes
-    from public.curriculum c
    where t.id = p_topic_id
      and t.tenant_id = v_uid
      and t.deleted_at is null
-     and c.id = t.curriculum_id
-     and c.tenant_id = v_uid
-     and c.deleted_at is null
   returning t.id into v_id;
   if v_id is null then
     raise exception 'update_curriculum_topic: not found' using errcode = 'P0002';

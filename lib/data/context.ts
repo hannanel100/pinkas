@@ -169,7 +169,8 @@ export type NoSubjectRpcs = {
   readonly duplicate_curriculum: { readonly p_curriculum_id: Uuid; readonly p_name: string };
   readonly archive_curriculum: { readonly p_curriculum_id: Uuid };
 };
-const NO_SUBJECT_RPCS: ReadonlySet<string> = new Set<keyof NoSubjectRpcs>([
+/** Exported for `context.test.ts`, which pins it; the check uses the private set. */
+export const NO_SUBJECT_RPC_NAMES: readonly (keyof NoSubjectRpcs)[] = Object.freeze([
   "bootstrap_instructor",
   "list_curricula",
   "get_curriculum",
@@ -179,7 +180,8 @@ const NO_SUBJECT_RPCS: ReadonlySet<string> = new Set<keyof NoSubjectRpcs>([
   "reorder_curriculum_topics",
   "duplicate_curriculum",
   "archive_curriculum",
-]);
+] as const);
+const NO_SUBJECT_RPCS: ReadonlySet<string> = new Set(NO_SUBJECT_RPC_NAMES);
 
 type RpcResult = { readonly data: unknown; readonly error: { readonly code?: string } | null };
 

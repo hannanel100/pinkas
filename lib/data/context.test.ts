@@ -4,6 +4,7 @@ import {
   AuditViolationError,
   ImpersonationRefusedError,
   NotAuthenticatedError,
+  NO_SUBJECT_RPC_NAMES,
   auditDescriptorOf,
   defineMutation,
   defineRead,
@@ -223,6 +224,20 @@ describe("defineRead — none and database", () => {
     });
     await expect(probe()).resolves.toBe("no client");
     expect(fake.queries).toHaveLength(0);
+  });
+
+  it("the 'none' allowlist is exactly these functions — each addition is a decision about the access log", () => {
+    expect([...NO_SUBJECT_RPC_NAMES].sort()).toEqual([
+      "add_curriculum_topic",
+      "archive_curriculum",
+      "bootstrap_instructor",
+      "create_curriculum",
+      "duplicate_curriculum",
+      "get_curriculum",
+      "list_curricula",
+      "reorder_curriculum_topics",
+      "update_curriculum_topic",
+    ]);
   });
 
   it("a 'none' body's rpc reaches the allowlist only, even when the type is cast away", async () => {

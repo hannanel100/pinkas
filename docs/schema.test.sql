@@ -2243,6 +2243,8 @@ create table test11.before as
   select 'b' as what, test11.fingerprint('11000000-0000-4000-8000-0000000000b1') as v
   union all
   select 'course', c::text from course c where id = '11200000-0000-4000-8000-0000000000a1';
+-- Two null fingerprints would compare equal: a baseline must exist.
+alter table test11.before alter column v set not null;
 grant select, insert on test11.before to authenticated;
 
 -- ---------- shape and grants ----------
@@ -2269,9 +2271,14 @@ begin
       raise exception 'FAIL: anon or service_role can execute %', r.fn;
     end if;
     -- lib/data/ calls these unlogged (subjects "none"), which is only right
-    -- while they touch nothing but templates.
-    if exists (select 1 from regexp_matches(r.prosrc, 'public\.(\w+)', 'g') m
-                where m[1] not in ('curriculum', 'curriculum_topic')) then
+    -- while they touch nothing but templates. search_path resolves no name in
+    -- `public`, so a relation must be written public.<name>; quoting it or
+    -- building the statement as text would hide it from that match.
+    if r.prosrc ~ '"' or r.prosrc ~* '\mexecute\M' or r.prosrc ~* '_to_xml' then
+      raise exception 'FAIL: % uses a quoted identifier or dynamic SQL', r.fn;
+    end if;
+    if exists (select 1 from regexp_matches(r.prosrc, '\mpublic\s*\.\s*(\w+)', 'gi') m
+                where lower(m[1]) not in ('curriculum', 'curriculum_topic')) then
       raise exception 'FAIL: % reaches a relation other than curriculum/curriculum_topic', r.fn;
     end if;
   end loop;
@@ -2337,7 +2344,7 @@ declare txt text; ids uuid[]; bad uuid[]; st text;
 begin
   select string_agg(title || order_index, ',' order by order_index) into txt
     from curriculum_topic where curriculum_id = '11000000-0000-4000-8000-0000000000a1';
-  if txt <> 'A31,A12,A23,A gone4' then raise exception 'FAIL: order after reorder is %', txt; end if;
+  if txt is distinct from 'A31,A12,A23,A gone4' then raise exception 'FAIL: order after reorder is %', txt; end if;
 
   -- lists that are not exactly the live topics, each once
   foreach txt in array array[
@@ -2354,7 +2361,7 @@ begin
     exception when others then st := sqlstate; end;
     if st is distinct from 'P0002' then raise exception 'FAIL: reorder with % gave %', txt, st; end if;
   end loop;
-  if test11.live_order('11000000-0000-4000-8000-0000000000a1') <> 'A3,A1,A2' then
+  if test11.live_order('11000000-0000-4000-8000-0000000000a1') is distinct from 'A3,A1,A2' then
     raise exception 'FAIL: a refused reorder changed the order';
   end if;
   raise notice 'PASS: #11 reorder commits; a list that is not the live topics is refused';
@@ -2417,13 +2424,14 @@ declare src uuid := '11000000-0000-4000-8000-0000000000a1'; dup uuid; n int; txt
 begin
   select v::uuid into dup from test11.before where what = 'copy_id';
   select * into c from curriculum where id = dup;
-  if c.name <> 'A copy' or c.description <> 'desc' or c.default_session_count <> 4
-     or c.default_price <> 1200.50 or c.is_archived or c.tenant_id <> auth.uid() then
+  if c.name is distinct from 'A copy' or c.description is distinct from 'desc'
+     or c.default_session_count is distinct from 4 or c.default_price is distinct from 1200.50
+     or c.is_archived is distinct from false or c.tenant_id is distinct from auth.uid() then
     raise exception 'FAIL: the copy is %', c;
   end if;
   select string_agg(concat_ws(':', order_index, title, description, estimated_minutes), ',' order by order_index)
     into txt from curriculum_topic where curriculum_id = dup;
-  if txt <> '1:A3:30,2:A1:d1:45,3:A2' then raise exception 'FAIL: copied topics are %', txt; end if;
+  if txt is distinct from '1:A3:30,2:A1:d1:45,3:A2' then raise exception 'FAIL: copied topics are %', txt; end if;
   select count(*) into n from curriculum_topic a join curriculum_topic b on a.id = b.id
    where a.curriculum_id = src and b.curriculum_id = dup;
   if n <> 0 then raise exception 'FAIL: the copy shares % topic rows', n; end if;
@@ -2437,7 +2445,7 @@ begin
   perform update_curriculum_topic(ids[1], 'changed', 'changed', 5::smallint);
   perform reorder_curriculum_topics(dup, ids);
   perform add_curriculum_topic(dup, 'extra');
-  if test11.live_order(dup) <> 'changed,A1,A3,extra' then
+  if test11.live_order(dup) is distinct from 'changed,A1,A3,extra' then
     raise exception 'FAIL: edits to the copy gave %', test11.live_order(dup);
   end if;
   if test11.fingerprint('11000000-0000-4000-8000-0000000000a1') is distinct from
@@ -2462,10 +2470,10 @@ begin
   perform update_curriculum_topic('11100000-0000-4000-8000-0000000000a1', 'A1 edited', null, null);
   perform reorder_curriculum_topics(src, array[v_new, '11100000-0000-4000-8000-0000000000a1',
     '11100000-0000-4000-8000-0000000000a2', '11100000-0000-4000-8000-0000000000a3']::uuid[]);
-  if test11.live_order(src) <> 'A4,A1 edited,A2,A3' then
+  if test11.live_order(src) is distinct from 'A4,A1 edited,A2,A3' then
     raise exception 'FAIL: edits to the original gave %', test11.live_order(src);
   end if;
-  if archive_curriculum(src) <> src or archive_curriculum(src) <> src then
+  if archive_curriculum(src) is distinct from src or archive_curriculum(src) is distinct from src then
     raise exception 'FAIL: archiving is not idempotent';
   end if;
   if test11.fingerprint(dup) is distinct from (select v from test11.before where what = 'copy') then
@@ -2478,9 +2486,9 @@ begin
      or not exists (select 1 from list_curricula(true) l where l.id = src and l.is_archived and l.topic_count = 4) then
     raise exception 'FAIL: the archived curriculum is listed wrongly';
   end if;
-  if get_curriculum(src) ->> 'is_archived' <> 'true'
-     or get_curriculum(src) ->> 'default_price' <> '1200.50'
-     or get_curriculum(src) #>> '{topics,1,title}' <> 'A1 edited' then
+  if get_curriculum(src) ->> 'is_archived' is distinct from 'true'
+     or get_curriculum(src) ->> 'default_price' is distinct from '1200.50'
+     or get_curriculum(src) #>> '{topics,1,title}' is distinct from 'A1 edited' then
     raise exception 'FAIL: the archived curriculum reads as %', get_curriculum(src);
   end if;
   if (select c::text from course c where id = '11200000-0000-4000-8000-0000000000a1')
