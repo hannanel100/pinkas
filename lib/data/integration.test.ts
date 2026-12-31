@@ -31,7 +31,8 @@ import { getTodayScreen } from "./today";
  *   PINKAS_IT_JWT_SECRET      PostgREST's jwt-secret
  *   PINKAS_IT_DATABASE_URL    superuser URL of the same database, for assertions
  *
- * Skipped otherwise; wiring it into CI is `qa`'s (ci.yml).
+ * Skipped otherwise. scripts/integration-stack.sh starts both and prints these;
+ * `pnpm run test:integration`, which CI runs, fails if anything here is skipped.
  *
  * The superuser connection only READS, to assert what the data layer wrote —
  * above all the access log. Every fixture is created through `lib/data/`.
@@ -58,6 +59,11 @@ function sql(query: string): string {
 
 const A = randomUUID();
 const B = randomUUID();
+// Relative to today: a fixed date passes, and then no slot can be proposed.
+const daysFromNow = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+const WEDDING = daysFromNow(90);
+const DEADLINE = daysFromNow(90 - 14);
+const REBOOKED = daysFromNow(70);
 const NOTE = `secret note ${randomUUID()}`;
 const templates = [{ name: "reminder", body: "שלום {{bride_name}}, נתראה ב-{{date}}" }];
 const curriculum = {
@@ -91,7 +97,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
 
   it("creates a bride, a course with a snapshot, and confirms a proposed schedule", async () => {
     as(A);
-    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: "2036-12-20" as never });
+    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: WEDDING as never });
     expect(bride.ok).toBe(true);
     brideA = (bride as { value: { id: string } }).value.id;
     expect(sql(`select phone from bride where id = '${brideA}'`)).toBe("+972547654321");
@@ -101,7 +107,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     expect(course.ok).toBe(true);
     courseA = (course as { value: { id: string } }).value.id;
     expect(sql(`select target_end_date || ' ' || agreed_price || ' ' || status || ' ' || jsonb_array_length(curriculum_snapshot->'topics') from course where id = '${courseA}'`))
-      .toBe("2036-12-06 2400.50 draft 3");
+      .toBe(`${DEADLINE} 2400.50 draft 3`);
 
     const proposal = await recomputeSchedule(courseA, { cadence: { kind: "perWeek", n: 1 } });
     expect(proposal.ok).toBe(true);
@@ -153,12 +159,12 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     as(A);
     const s = sessions[1]!.id;
     await expect(cancel(s)).resolves.toMatchObject({ ok: true });
-    const r = await reschedule(s, { date: "2026-11-30" as never, time: "10:15" });
+    const r = await reschedule(s, { date: REBOOKED as never, time: "10:15" });
     expect(r.ok).toBe(true);
     expect(sql(`select status from session where id = '${s}'`)).toBe("cancelled");
     expect(
       sql(`select to_char(scheduled_at at time zone 'Asia/Jerusalem', 'YYYY-MM-DD HH24:MI') || ' ' || is_pinned from session where rescheduled_from_session_id = '${s}'`),
-    ).toBe("2026-11-30 10:15 true");
+    ).toBe(`${REBOOKED} 10:15 true`);
   });
 
   it("Today is one RPC whose log rows are written in-database", async () => {
@@ -267,20 +273,28 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
       upsertSessionRecord({ sessionId: sessions[2]!.id, coveredTopicIds: [], privateNote: "x", needsReviewNote: null }),
     ).resolves.toStrictEqual({ ok: false });
     await expect(
-      confirmSchedule({ courseId: courseA, slots: [{ orderIndex: 3, date: "2026-11-01" as never }], time: "09:00" }),
+      confirmSchedule({ courseId: courseA, slots: [{ orderIndex: 3, date: daysFromNow(41) as never }], time: "09:00" }),
     ).resolves.toStrictEqual({ ok: false });
     const curB = sql(`select id from curriculum where tenant_id = '${B}'`);
     await expect(createCourse({ brideId: brideA, curriculumId: curB })).resolves.toEqual({ ok: false, invalid: ["brideId"] });
     const paymentsBefore = sql("select count(*) from payment");
     await expect(
-      recordPayment({ courseId: courseA, amount: "1", method: "cash", payer: "bride", paidAt: "2026-01-01" }),
+      recordPayment({ courseId: courseA, amount: "1", method: "cash", payer: "bride", paidAt: daysFromNow(-10) }),
     ).resolves.toEqual({ ok: false, invalid: ["courseId"] });
     expect(sql("select count(*) from payment")).toBe(paymentsBefore);
     await expect(getCoursePayments(courseA)).resolves.toBeNull();
     await expect(getFinances()).resolves.toBeNull();
-    // RLS alone, without the tenant filter in the code
-    const raw = await postgrestClient(URL_!, SECRET!, { sub: B, role: "authenticated" }).from("payment").select("id");
-    expect(raw).toMatchObject({ error: null, data: [] });
+    // RLS alone, on every tenant table, without the tenant filter in the code —
+    // which would otherwise hide a broken policy. 42501: no grant to read at all.
+    const tables = sql(`select table_name from information_schema.columns join information_schema.tables using (table_schema, table_name)
+      where table_schema = 'public' and column_name = 'tenant_id' and table_type = 'BASE TABLE'`).split("\n");
+    expect(tables).toEqual(expect.arrayContaining(["bride", "course", "session", "session_record", "payment", "access_log"]));
+    const raw = postgrestClient(URL_!, SECRET!, { sub: B, role: "authenticated" });
+    for (const table of tables) {
+      const { data, error } = await raw.from(table).select("tenant_id").neq("tenant_id", B);
+      expect([table, error?.code === "42501" ? [] : (error ?? data)]).toEqual([table, []]);
+    }
+    await expect(raw.from("instructor").select("id")).resolves.toMatchObject({ error: null, data: [{ id: B }] });
     await expect(getTodayScreen()).resolves.toMatchObject({ risk: [], onTrackCount: 0, sessionsToday: [] });
 
     expect(sql(`select status || ' ' || coalesce(to_char(scheduled_at, 'YYYY'), '-') from session where id = '${sessions[2]!.id}'`)).toMatch(/^planned 20\d\d$/);

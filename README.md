@@ -22,6 +22,7 @@ pnpm dev                     # http://localhost:3000/today
 | `pnpm test` | Vitest, over the pure engines |
 | `pnpm test:e2e` | Playwright, RTL at 375px |
 | `pnpm test:schema` | the isolation suite against a real Postgres |
+| `pnpm test:integration` | `lib/data/` against real Postgres + PostgREST; start them with `scripts/integration-stack.sh`. A skipped test is a failure |
 
 ### Lint is where the invariants live
 
