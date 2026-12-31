@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-import { postgrestClient } from "@/lib/supabase/testing/postgrest-client";
+import { postgrestClient, signJwt } from "@/lib/supabase/testing/postgrest-client";
 
 import { createBride, getBrideCard, listBrides } from "./brides";
 import { confirmSchedule, createCourse, recomputeSchedule } from "./courses";
@@ -18,6 +18,7 @@ import {
   updateTopic,
 } from "./curricula";
 import { bootstrapInstructor } from "./instructor";
+import { getCoursePayments, getFinances, recordPayment } from "./payments";
 import { readSessionRecords, upsertSessionRecord } from "./records";
 import { cancel, markDone, reschedule } from "./sessions";
 import { getTodayScreen } from "./today";
@@ -57,10 +58,6 @@ function sql(query: string): string {
 
 const A = randomUUID();
 const B = randomUUID();
-// Relative to today: a fixed date passes, and then no slot can be proposed.
-const daysFromNow = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
-const WEDDING = daysFromNow(90);
-const DEADLINE = daysFromNow(90 - 14);
 const NOTE = `secret note ${randomUUID()}`;
 const templates = [{ name: "reminder", body: "שלום {{bride_name}}, נתראה ב-{{date}}" }];
 const curriculum = {
@@ -94,7 +91,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
 
   it("creates a bride, a course with a snapshot, and confirms a proposed schedule", async () => {
     as(A);
-    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: WEDDING as never });
+    const bride = await createBride({ firstName: "נועה", phone: "054-765-4321", weddingDate: "2036-12-20" as never });
     expect(bride.ok).toBe(true);
     brideA = (bride as { value: { id: string } }).value.id;
     expect(sql(`select phone from bride where id = '${brideA}'`)).toBe("+972547654321");
@@ -104,7 +101,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     expect(course.ok).toBe(true);
     courseA = (course as { value: { id: string } }).value.id;
     expect(sql(`select target_end_date || ' ' || agreed_price || ' ' || status || ' ' || jsonb_array_length(curriculum_snapshot->'topics') from course where id = '${courseA}'`))
-      .toBe(`${DEADLINE} 2400.50 draft 3`);
+      .toBe("2036-12-06 2400.50 draft 3");
 
     const proposal = await recomputeSchedule(courseA, { cadence: { kind: "perWeek", n: 1 } });
     expect(proposal.ok).toBe(true);
@@ -174,6 +171,90 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     expect(after - before).toBe(1); // one bride in the document
   });
 
+  it("payments: many payers sum exactly, and the list adds up to Today's number", async () => {
+    as(A);
+    const day = (offset: number) => sql(`select ((now() at time zone 'Asia/Jerusalem')::date + (${offset}))::text`);
+    const [past, today, future] = [day(-10), day(0), day(30)];
+    const curId = sql(`select id from curriculum where tenant_id = '${A}'`);
+    const course = async (agreedPrice: string | null, status: string) => {
+      const c = await createCourse({ brideId: brideA, curriculumId: curId, agreedPrice });
+      if (!c.ok) throw new Error("fixture course");
+      // Completion is #14's; until it lands no lib/data function reaches these states.
+      sql(`update course set status = '${status}' where id = '${c.value.id}'`);
+      return c.value.id;
+    };
+    const pay = (courseId: string, amount: string, payer = "bride", paidAt = past) =>
+      recordPayment({ courseId, amount, method: "bit", payer, paidAt });
+    const balance = async (id: string) => {
+      const c = await getCoursePayments(id);
+      return [c?.debt, c?.paid.amount];
+    };
+    const ils = (amount: string) => ({ amount, currency: "ILS" });
+
+    // courseA: 2400.50 agreed, active. Two payers, float-hostile amounts, dated up to today.
+    for (const [amount, payer, on] of [["0.10", "bride", past], ["0.20", "religious_council", past], ["1000", "family", today]] as const) {
+      expect((await pay(courseA, amount, payer, on)).ok).toBe(true);
+    }
+    expect(await balance(courseA)).toEqual([
+      { state: "open", agreedPrice: ils("2400.50"), outstanding: ils("1400.20") },
+      "1000.30",
+    ]);
+
+    const full = await course("300.30", "completed");
+    await pay(full, "100.10");
+    await pay(full, "200.20", "family");
+    expect(await balance(full)).toEqual([{ state: "settled", agreedPrice: ils("300.30") }, "300.30"]);
+
+    const over = await course("99999999.99", "active");
+    await pay(over, "99999999.99");
+    await pay(over, "0.01", "other");
+    expect(await balance(over)).toEqual([
+      { state: "overpaid", agreedPrice: ils("99999999.99"), overpaidBy: ils("0.01") },
+      "100000000.00",
+    ]);
+
+    const unpriced = await course(null, "active");
+    await pay(unpriced, "50");
+    expect(await balance(unpriced)).toEqual([{ state: "no_agreed_price" }, "50.00"]);
+
+    const cheque = await course("500", "active");
+    await pay(cheque, "500", "bride", future);
+    const c = await getCoursePayments(cheque);
+    expect(c).toMatchObject({ debt: { state: "open", outstanding: ils("500.00") }, postDated: ils("500.00") });
+    expect(c?.payments[0]?.standing).toBe("post_dated");
+
+    // A foreign-currency payment (nothing in lib/data writes one) and a deleted one.
+    sql(`insert into payment (tenant_id, course_id, amount, currency, method, paid_at, deleted_at) values
+      ('${A}', '${cheque}', 70, 'USD', 'cash', '${past}', null), ('${A}', '${cheque}', 80, 'ILS', 'cash', '${past}', now())`);
+
+    const cancelled = await course("5000", "cancelled");
+    expect(await balance(cancelled)).toEqual([{ state: "not_due", agreedPrice: ils("5000.00") }, "0.00"]);
+
+    const finances = await getFinances();
+    const screen = await getTodayScreen();
+    expect(finances?.outstanding).toEqual(ils("1900.20"));
+    expect(screen.payments.outstanding).toEqual(finances?.outstanding);
+    expect(screen.payments.openCourseCount).toBe(finances?.courses.filter((x) => x.debt.state === "open").length);
+    expect(screen.payments.otherCurrencyPaymentCount).toBe(1);
+    expect(finances?.courses.map((x) => x.otherCurrencyPaymentCount).reduce((a, b) => a + b, 0)).toBe(1);
+    expect(finances?.courses.map((x) => x.courseId).sort()).toEqual([courseA, full, over, unpriced, cheque].sort());
+
+    const logged = (action: string) =>
+      sql(`select count(*) || ' ' || count(distinct request_id) from access_log
+           where tenant_id = '${A}' and resource = 'payment' and action = '${action}' and bride_id = '${brideA}'`);
+    expect(logged("create")).toBe("9 9");
+    expect(logged("read")).toBe("7 7");
+  });
+
+  it("numeric is a bare JSON number on the wire, and a string once cast", async () => {
+    as(A);
+    const jwt = signJwt(SECRET!, { sub: A, role: "authenticated", exp: Math.floor(Date.now() / 1000) + 60 });
+    const wire = async (select: string) =>
+      (await fetch(`${URL_}/course?id=eq.${courseA}&select=${select}`, { headers: { Authorization: `Bearer ${jwt}` } })).text();
+    expect(await wire("agreed_price")).toBe('[{"agreed_price":2400.50}]');
+    expect(await wire("agreed_price::text")).toBe('[{"agreed_price":"2400.50"}]');
+  });
+
   it("another tenant sees and changes nothing — refused in the query AND by RLS", async () => {
     as(B);
     await expect(listBrides()).resolves.toEqual([]);
@@ -190,6 +271,16 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
     ).resolves.toStrictEqual({ ok: false });
     const curB = sql(`select id from curriculum where tenant_id = '${B}'`);
     await expect(createCourse({ brideId: brideA, curriculumId: curB })).resolves.toEqual({ ok: false, invalid: ["brideId"] });
+    const paymentsBefore = sql("select count(*) from payment");
+    await expect(
+      recordPayment({ courseId: courseA, amount: "1", method: "cash", payer: "bride", paidAt: "2026-01-01" }),
+    ).resolves.toEqual({ ok: false, invalid: ["courseId"] });
+    expect(sql("select count(*) from payment")).toBe(paymentsBefore);
+    await expect(getCoursePayments(courseA)).resolves.toBeNull();
+    await expect(getFinances()).resolves.toBeNull();
+    // RLS alone, without the tenant filter in the code
+    const raw = await postgrestClient(URL_!, SECRET!, { sub: B, role: "authenticated" }).from("payment").select("id");
+    expect(raw).toMatchObject({ error: null, data: [] });
     await expect(getTodayScreen()).resolves.toMatchObject({ risk: [], onTrackCount: 0, sessionsToday: [] });
 
     expect(sql(`select status || ' ' || coalesce(to_char(scheduled_at, 'YYYY'), '-') from session where id = '${sessions[2]!.id}'`)).toMatch(/^planned 20\d\d$/);
@@ -293,7 +384,7 @@ describe.skipIf(!URL_ || !SECRET || !DB)("lib/data against Postgres + PostgREST"
       sql(`select count(*) from access_log where tenant_id = '${A}' and request_id !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`),
     ).toBe("0");
     expect(sql(`select string_agg(distinct resource, ',' order by resource) from access_log where tenant_id = '${A}'`)).toBe(
-      "bride,bride_card,course,schedule,session,session_record,today_screen",
+      "bride,bride_card,course,payment,schedule,session,session_record,today_screen",
     );
   });
 });

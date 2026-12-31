@@ -14,7 +14,8 @@ nothing here touches a database or a clock — which is the point of the boundar
 
 **Invariant 4 is enforced by `eslint.config.mjs`**: this directory may not import from `lib/data/`,
 `lib/supabase/`, `next`, `react` or `node:*`, and may not call `new Date()` or `Date.now()` —
-`today` is injected. If a change here seems to need a database read, the read belongs in `lib/data/`
+`today` is injected. From this repo it may import only itself, because the bride portal can import it
+(invariant 5). If a change here seems to need a database read, the read belongs in `lib/data/`
 and the value belongs in the input type.
 
 ## Decisions these modules make, that the SDD left open

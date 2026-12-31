@@ -170,7 +170,8 @@ const portalUrlSyntax = [
  * lib/data/context would reach defineRead/defineMutation unseen (#60
  * re-review). Banned by source text everywhere this fragment is composed —
  * app/, components/, and lib/ (nothing in lib/data imports it dynamically
- * either). Static imports of its non-define exports stay legal.
+ * either). Static imports of its non-define exports stay legal. Template and
+ * concatenated specifiers are computedImportSyntax's, below.
  */
 const DATA_CONTEXT = /(?:^|\/)data\/context(?:\.[cm]?[jt]s)?$/;
 const dynamicContextSyntax = [
@@ -179,10 +180,20 @@ const dynamicContextSyntax = [
     message:
       "No dynamic import of lib/data/context (invariant 3, SDD §13): data functions are defined in lib/data/ only.",
   },
+];
+
+/**
+ * Every import boundary here reads the specifier or resolves it, and neither
+ * is possible for `` import(`@/lib/data/${n}`) `` or `import("a" + b)` (#62).
+ * So the argument must be a plain string literal, which
+ * import/no-restricted-paths can then resolve. A template is refused even
+ * without an expression in it: that rule does not read templates.
+ */
+const computedImportSyntax = [
   {
-    selector: `ImportExpression > TemplateLiteral.source > TemplateElement[value.raw=/data\\/context/]`,
+    selector: "ImportExpression[source.type!='Literal']",
     message:
-      "No dynamic import of lib/data/context (invariant 3, SDD §13): data functions are defined in lib/data/ only.",
+      "import() takes a plain string literal here: a computed specifier cannot be checked against the lib/data/ and portal boundaries (invariants 3 and 5, SDD §13).",
   },
 ];
 
@@ -313,6 +324,38 @@ const instructorCannotReachPortalData = {
 const PORTAL_ALLOWLIST_MESSAGE =
   "The bride portal (Path 2) may import lib/data/portal.ts, lib/domain/, lib/i18n/ and components/ui/ only — never an instructor data module, a client, or anything that re-exports one (invariant 5, ADR-0010, SDD §2.3).";
 
+/**
+ * What the portal may import must be closed under import, or a re-export
+ * reopens the boundary: import/no-restricted-paths sees one hop at a time, so
+ * barring these modules from lib/data/ alone let lib/domain/x.ts re-export
+ * from an unrestricted lib/y.ts that re-exports lib/data/brides (#62). Each
+ * entry is therefore an allowlist over the whole repo (`from: "./"`), and
+ * everything on a `may` list is itself a `module` with an entry here. Keep it
+ * that way when adding one.
+ */
+const PORTAL_REACHABLE = [
+  { module: ["./lib/domain"], may: [] },
+  { module: ["./lib/i18n"], may: ["./lib/domain"] },
+  { module: ["./components/ui"], may: ["./lib/i18n", "./lib/domain"] },
+  { module: ["./app/fonts.ts"], may: [] },
+  {
+    // The client-free helpers lib/data/portal.ts may use.
+    module: [
+      "./lib/data/secret.ts",
+      "./lib/data/internal/ids.ts",
+      "./lib/data/internal/errors.ts",
+      "./lib/data/internal/clock.ts",
+    ],
+    may: ["./lib/domain"],
+  },
+];
+const portalReachableZones = PORTAL_REACHABLE.map(({ module, may }) => ({
+  target: module,
+  from: "./",
+  except: ["./node_modules", ...module, ...may],
+  message: `The bride portal can reach this module, so it may import only itself${may.map((m) => `, ${m.slice(2)}/`).join("")} and packages. Anything else could re-export lib/data/ to the portal (invariant 5, ADR-0010, SDD §2.3).`,
+}));
+
 /* ── Config ──────────────────────────────────────────────────────────────── */
 
 const eslintConfig = defineConfig([
@@ -407,11 +450,10 @@ const eslintConfig = defineConfig([
     //
     // The portal (Path 2) is an ALLOWLIST, not a denylist: a denylist misses a
     // re-export through any module nobody thought to ban. app/(portal)/ may
-    // import from lib/ only lib/data/portal.ts, lib/domain/ and lib/i18n/;
-    // from components/ only components/ui/; from app/ only itself and the
-    // shared shell (fonts, globals.css). Those allowed modules are in turn
-    // barred from lib/data/ and lib/supabase/, so the allowlist is closed
-    // under re-export.
+    // import, from the whole repo, only itself, lib/data/portal.ts,
+    // lib/domain/, lib/i18n/, components/ui/ and the shared shell (fonts,
+    // globals.css). Each of those is an allowlist in turn (PORTAL_REACHABLE),
+    // so the set is closed under re-export.
     name: "pinkas/resolved-path-boundaries",
     files: ["**/*.{ts,tsx,mts}"],
     ignores: ["**/*.test.{ts,tsx}", "lib/data/testing/**", "lib/supabase/testing/**"],
@@ -429,43 +471,62 @@ const eslintConfig = defineConfig([
                 "Test support is importable from *.test.ts only — it fakes or bypasses the access log (#60 review).",
             },
             {
-              target: "./app/(portal)",
-              from: "./lib",
-              except: ["./data/portal.ts", "./domain", "./i18n"],
-              message: PORTAL_ALLOWLIST_MESSAGE,
-            },
-            {
-              target: "./app/(portal)",
-              from: "./components",
-              except: ["./ui"],
-              message: PORTAL_ALLOWLIST_MESSAGE,
-            },
-            {
-              target: "./app/(portal)",
-              from: "./app",
-              except: ["./(portal)", "./fonts.ts", "./globals.css"],
-              message: PORTAL_ALLOWLIST_MESSAGE,
-            },
-            {
-              // What the portal may import must not itself reach the data
-              // layer — otherwise one re-export reopens the boundary.
-              target: ["./lib/domain", "./lib/i18n", "./components/ui", "./app/fonts.ts"],
-              from: ["./lib/data", "./lib/supabase"],
+              // Test files are exempt from this rule, so one that re-exported
+              // a data module would be a way around it (#62).
+              target: "./",
+              from: "./**/*.test.{ts,tsx}",
               message:
-                "This module is importable by the bride portal, so it may not reach lib/data/ or lib/supabase/ (invariant 5, SDD §2.3).",
+                "Nothing imports a *.test.ts file: tests are exempt from the import boundaries, so a re-export from one would walk past them.",
             },
+            {
+              // userClientPattern by resolved path: `../supabase/user.js` and
+              // import("@/lib/supabase/user") are invisible to
+              // no-restricted-imports. Everything but lib/supabase/ itself
+              // and lib/data/context.ts.
+              target: [
+                "./!(lib)/**",
+                "./lib/*.{ts,tsx}",
+                "./lib/!(data|supabase)/**",
+                "./lib/data/!(context).{ts,tsx}",
+                "./lib/data/*/**",
+              ],
+              from: "./lib/supabase",
+              message: userClientPattern.message,
+            },
+            {
+              target: "./app/(portal)",
+              from: "./",
+              except: [
+                "./node_modules",
+                "./app/(portal)",
+                "./app/fonts.ts",
+                "./app/globals.css",
+                "./components/ui",
+                "./lib/data/portal.ts",
+                "./lib/domain",
+                "./lib/i18n",
+              ],
+              message: PORTAL_ALLOWLIST_MESSAGE,
+            },
+            ...portalReachableZones,
             {
               // lib/data/portal.ts: Path 2. Of lib/data/ it may use only the
-              // pure, client-free helpers; nothing from lib/supabase/.
+              // pure, client-free helpers; nothing from lib/supabase/, and
+              // nothing unlisted that could re-export either.
               target: "./lib/data/portal.ts",
-              from: "./lib/data",
-              except: ["./portal.ts", "./secret.ts", "./internal/ids.ts", "./internal/errors.ts", "./internal/clock.ts"],
-              message: PORTAL_ALLOWLIST_MESSAGE,
-            },
-            {
-              target: "./lib/data/portal.ts",
-              from: "./lib/supabase",
-              message: PORTAL_ALLOWLIST_MESSAGE,
+              from: "./",
+              except: [
+                "./node_modules",
+                "./lib/data/portal.ts",
+                "./lib/data/secret.ts",
+                "./lib/data/internal/ids.ts",
+                "./lib/data/internal/errors.ts",
+                "./lib/data/internal/clock.ts",
+                "./lib/domain",
+                "./lib/i18n",
+              ],
+              message:
+                "lib/data/portal.ts may import only its client-free helpers (secret, internal/ids, internal/errors, internal/clock), lib/domain/, lib/i18n/ and packages (invariant 5, ADR-0010, SDD §2.3).",
             },
             {
               // And the other direction: nothing but the portal route
@@ -495,6 +556,7 @@ const eslintConfig = defineConfig([
         ...serviceKeySyntax,
         ...portalUrlSyntax,
         ...dynamicContextSyntax,
+        ...computedImportSyntax,
       ],
     },
   },
@@ -512,6 +574,7 @@ const eslintConfig = defineConfig([
         ...serviceKeySyntax,
         ...portalUrlSyntax,
         ...dynamicContextSyntax,
+        ...computedImportSyntax,
       ],
     },
   },
@@ -521,7 +584,22 @@ const eslintConfig = defineConfig([
     // composes the same fragment in its own block below.
     name: "pinkas/lib-syntax",
     files: ["lib/**/*.{ts,tsx,mts}"],
-    ignores: ["lib/domain/**", "lib/data/portal.ts"],
+    ignores: ["lib/domain/**", "lib/data/portal.ts", "lib/data/brand.test.ts"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        ...serviceKeySyntax,
+        ...portalUrlSyntax,
+        ...dynamicContextSyntax,
+        ...computedImportSyntax,
+      ],
+    },
+  },
+  {
+    // The brand test imports every lib/data module by listing the directory,
+    // so its import() is computed by design. Every other ban still applies.
+    name: "pinkas/brand-test-syntax",
+    files: ["lib/data/brand.test.ts"],
     rules: {
       "no-restricted-syntax": [
         "error",
@@ -537,13 +615,18 @@ const eslintConfig = defineConfig([
     name: "pinkas/portal-module-syntax",
     files: ["lib/data/portal.ts"],
     rules: {
-      "no-restricted-syntax": ["error", ...serviceKeySyntax, ...dynamicContextSyntax],
+      "no-restricted-syntax": [
+        "error",
+        ...serviceKeySyntax,
+        ...dynamicContextSyntax,
+        ...computedImportSyntax,
+      ],
     },
   },
 
   {
     name: "pinkas/domain-is-pure",
-    files: ["lib/domain/**/*.ts"],
+    files: ["lib/domain/**/*.{ts,tsx}"],
     rules: {
       "no-restricted-syntax": [
         "error",
@@ -551,6 +634,7 @@ const eslintConfig = defineConfig([
         ...serviceKeySyntax,
         ...portalUrlSyntax,
         ...dynamicContextSyntax,
+        ...computedImportSyntax,
       ],
       "no-restricted-imports": [
         "error",
@@ -593,6 +677,24 @@ const eslintConfig = defineConfig([
             defineOutsidePattern,
             instructorCannotReachPortalData,
           ],
+        },
+      ],
+    },
+  },
+
+  {
+    // The blocks above match .ts and .tsx, so a file with any other extension
+    // would be source that no boundary reads. Refuse the file itself. Last on
+    // purpose: it replaces no-restricted-syntax for a file that fails anyway.
+    name: "pinkas/typescript-source-only",
+    files: ["{app,lib,components}/**/*.{js,jsx,mjs,cjs,mts,cts}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "Program",
+          message:
+            "Source under app/, lib/ and components/ is .ts or .tsx only: the invariant rules match those extensions, so any other file would escape them.",
         },
       ],
     },

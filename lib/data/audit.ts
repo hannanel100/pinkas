@@ -60,6 +60,7 @@ export const ACCESS_RESOURCES = [
   "instructor",
   "curriculum",
   "course",
+  "payment",
   "schedule",
   "session",
   "session_record",
