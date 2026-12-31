@@ -3325,3 +3325,363 @@ delete from bride where id = 'b1000000-0000-4000-8000-000000000551';
 -- =============================================================
 -- END #55
 -- =============================================================
+
+-- =============================================================
+-- BEGIN #68 — confirm_schedule: sessions, course and bride together
+-- Requires migration 0011_confirm_schedule.sql.
+-- =============================================================
+-- Tenants: P = 68000000-…-a0 the caller, Q = 68000000-…-b0 another tenant.
+-- Brides 681…NN and their courses 682…NN share the last two digits.
+reset role;
+reset request.jwt.claims;
+set timezone = 'UTC';
+
+insert into instructor (id, full_name, phone) values
+  ('68000000-0000-4000-8000-0000000000a0', 'Tenant P (#68)', '050-0000681'),
+  ('68000000-0000-4000-8000-0000000000b0', 'Tenant Q (#68)', '050-0000682');
+insert into bride (id, tenant_id, first_name, status, deleted_at)
+select ('68100000-0000-4000-8000-0000000000' || k)::uuid, '68000000-0000-4000-8000-0000000000a0', k, st::bride_status, del
+from (values
+  ('01', 'lead', null), ('02', 'completed', null), ('03', 'paused', null), ('04', 'cancelled', null), ('05', 'active', null),
+  ('06', 'lead', null), ('07', 'lead', null),      -- completed / cancelled course
+  ('08', 'lead', null), ('09', 'lead', now()),     -- soft-deleted course / bride
+  ('10', 'lead', null), ('11', 'lead', null),      -- sessions / atomicity
+  ('21', 'active', null), ('22', 'active', null), ('23', 'lead', null),   -- concurrency
+  ('24', 'lead', null), ('25', 'lead', null), ('26', 'active', null)
+) v(k, st, del);
+insert into course (id, tenant_id, bride_id, curriculum_snapshot, status, completed_at, deleted_at)
+select ('68200000-0000-4000-8000-0000000000' || k)::uuid, '68000000-0000-4000-8000-0000000000a0',
+       ('68100000-0000-4000-8000-0000000000' || k)::uuid, '{}', st::course_status,
+       case when st = 'completed' then now() end, del
+from (values
+  ('01', 'draft', null), ('02', 'draft', null), ('03', 'draft', null), ('04', 'draft', null), ('05', 'draft', null),
+  ('06', 'completed', null), ('07', 'cancelled', null), ('08', 'draft', now()), ('09', 'draft', null),
+  ('10', 'draft', null), ('11', 'draft', null),
+  ('21', 'active', null), ('22', 'active', null), ('23', 'draft', null),
+  ('24', 'draft', null), ('25', 'draft', null), ('26', 'active', null)
+) v(k, st, del);
+
+create schema test68;
+grant usage on schema test68 to authenticated;
+-- course status / bride status / live sessions, by the shared last two digits
+create function test68.state(k text) returns text language sql stable as $$
+  select c.status || '/' || b.status || '/' ||
+         (select count(*) from public.session s where s.course_id = c.id and s.deleted_at is null)
+  from public.course c join public.bride b on b.id = c.bride_id
+  where c.id = ('68200000-0000-4000-8000-0000000000' || k)::uuid
+$$;
+create function test68.confirm(k text, idx integer[] default array[1, 2]) returns text language sql volatile as $$
+  select r.bride_status || '/' || cardinality(r.session_ids)
+  from public.confirm_schedule(
+    ('68200000-0000-4000-8000-0000000000' || k)::uuid, idx,
+    (select array_agg(timestamptz '2031-05-01 15:00+00' + i * interval '7 days' order by n)
+     from unnest(idx) with ordinality t(i, n))) r
+$$;
+grant execute on all functions in schema test68 to authenticated;
+
+-- ---------- shape and grants ----------
+do $$
+declare
+  sig constant text := 'public.confirm_schedule(uuid,integer[],timestamptz[],boolean,text,integer)';
+  f   pg_proc%rowtype;
+  rl  text;
+begin
+  select * into f from pg_proc where oid = to_regprocedure(sig);
+  if f.oid is null then raise exception 'FAIL: % is missing', sig; end if;
+  if (select count(*) from pg_proc where proname = 'confirm_schedule') is distinct from 1 then
+    raise exception 'FAIL: confirm_schedule is overloaded';
+  end if;
+  if f.prosecdef then raise exception 'FAIL: confirm_schedule is SECURITY DEFINER (invariant 1)'; end if;
+  if f.prokind is distinct from 'f' then raise exception 'FAIL: confirm_schedule is not a function'; end if;
+  if f.proconfig is distinct from array['search_path=pg_catalog, pg_temp'] then
+    raise exception 'FAIL: confirm_schedule search_path is %', f.proconfig;
+  end if;
+  if has_function_privilege('authenticated', f.oid, 'execute') is distinct from true then
+    raise exception 'FAIL: authenticated cannot execute confirm_schedule';
+  end if;
+  if exists (select 1 from aclexplode(f.proacl) a where a.grantee = 0) then
+    raise exception 'FAIL: PUBLIC can execute confirm_schedule';
+  end if;
+  foreach rl in array array['anon', 'service_role'] loop
+    execute format('set local role %I', rl);
+    begin
+      perform public.confirm_schedule('68200000-0000-4000-8000-000000000001', '{}', '{}');
+      raise exception 'FAIL: % executed confirm_schedule', rl;
+    exception when insufficient_privilege then null;
+    end;
+    reset role;
+  end loop;
+  raise notice 'PASS: #68 confirm_schedule is invoker-rights, pinned, granted only to authenticated';
+end $$;
+
+-- ---------- refusals: one error for every reason ----------
+create table test68.refusal (who text, k text, err text);
+grant insert, select on test68.refusal to authenticated;
+do $$
+declare
+  who record; kk text; st text; msg text;
+begin
+  for who in select * from (values
+      ('Q', '68000000-0000-4000-8000-0000000000b0', array['01', '05', '06', '21', 'ff']),  -- P's, by primary key; ff does not exist
+      ('P', '68000000-0000-4000-8000-0000000000a0', array['06', '07', '08', '09', 'ff']))  -- completed, cancelled, both soft-deletes
+    v(name, sub, ks)
+  loop
+    perform set_config('request.jwt.claims', json_build_object('sub', who.sub)::text, true);
+    set local role authenticated;
+    foreach kk in array who.ks loop
+      begin
+        perform test68.confirm(kk);
+        insert into test68.refusal values (who.name, kk, 'NONE');
+      exception when others then
+        get stacked diagnostics st = returned_sqlstate, msg = message_text;
+        insert into test68.refusal values (who.name, kk, st || ' ' || msg);
+      end;
+    end loop;
+    reset role;
+  end loop;
+  perform set_config('request.jwt.claims', '', true);
+
+  if (select count(*) from test68.refusal) is distinct from 10
+     or exists (select 1 from test68.refusal where err not like 'P0002 %')
+     or (select count(distinct err) from test68.refusal) is distinct from 1 then
+    raise exception 'FAIL: refusals differ, so they reveal a reason: %',
+      (select string_agg(r.who || r.k || '=' || r.err, '; ') from test68.refusal r);
+  end if;
+  if (select string_agg(test68.state(v.k), ' ' order by v.k)
+      from unnest(array['01', '05', '06', '07', '08', '09', '21']) v(k)) is distinct from
+     'draft/lead/0 draft/active/0 completed/lead/0 cancelled/lead/0 draft/lead/0 draft/lead/0 active/active/0' then
+    raise exception 'FAIL: a refused confirmation changed a row';
+  end if;
+  if exists (select 1 from session where tenant_id = '68000000-0000-4000-8000-0000000000b0') then
+    raise exception 'FAIL: a refused confirmation left a session with the other tenant';
+  end if;
+  raise notice 'PASS: #68 another tenant''s, missing, soft-deleted, completed and cancelled are refused alike, changing nothing';
+end $$;
+
+set role authenticated;
+set request.jwt.claims = '{}';
+do $$ begin
+  perform test68.confirm('01');
+  raise exception 'FAIL: confirm_schedule ran without a caller';
+exception when invalid_authorization_specification then null;
+end $$;
+
+set request.jwt.claims = '{"sub":"68000000-0000-4000-8000-0000000000a0"}';
+do $$
+declare
+  bad record;
+  t   constant timestamptz := '2031-05-01 15:00+00';
+begin
+  for bad in select * from (values
+      ('null indices',  null::integer[],      array[t]),
+      ('null times',    array[1],             null::timestamptz[]),
+      ('length',        array[1, 2],          array[t]),
+      ('null index',    array[1, null],       array[t, t]),
+      ('null time',     array[1, 2],          array[t, null]),
+      ('duplicate',     array[1, 1],          array[t, t]),
+      ('zero',          array[0],             array[t]),
+      ('too large',     array[201],           array[t]))
+    v(what, idx, at)
+  loop
+    begin
+      perform public.confirm_schedule('68200000-0000-4000-8000-000000000001', bad.idx, bad.at);
+      raise exception 'FAIL: malformed slots accepted: %', bad.what;
+    exception when invalid_parameter_value then null;
+    end;
+  end loop;
+  if test68.state('01') is distinct from 'draft/lead/0' then
+    raise exception 'FAIL: malformed slots changed a row: %', test68.state('01');
+  end if;
+  raise notice 'PASS: #68 no caller and malformed slots are refused';
+end $$;
+
+-- ---------- every bride status; then a retry after she was changed ----------
+do $$
+declare
+  e record; got text;
+begin
+  for e in select * from (values
+      ('01', 'active'), ('02', 'active'), ('03', 'active'), ('05', 'active'),
+      ('04', 'cancelled'))     -- never changed, and reported
+    v(k, bride)
+  loop
+    got := test68.confirm(e.k);
+    if got is distinct from e.bride || '/2' or test68.state(e.k) is distinct from 'active/' || e.bride || '/2' then
+      raise exception 'FAIL: confirming for bride %: returned %, state %', e.k, got, test68.state(e.k);
+    end if;
+    got := test68.confirm(e.k);  -- retry: same answer, nothing added
+    if got is distinct from e.bride || '/2' or test68.state(e.k) is distinct from 'active/' || e.bride || '/2' then
+      raise exception 'FAIL: retry for bride %: returned %, state %', e.k, got, test68.state(e.k);
+    end if;
+  end loop;
+  raise notice 'PASS: #68 lead, completed and paused become active; cancelled stays and is reported; a retry adds nothing';
+
+  -- The instructor has since set her status by hand. A late retry leaves it.
+  for e in select * from unnest(array['paused', 'completed', 'cancelled', 'lead']) v(st) loop
+    update bride set status = e.st::bride_status where id = '68100000-0000-4000-8000-000000000001';
+    got := test68.confirm('01');
+    if got is distinct from e.st || '/2' or test68.state('01') is distinct from 'active/' || e.st || '/2' then
+      raise exception 'FAIL: a retry changed a bride since set to %: returned %, state %', e.st, got, test68.state('01');
+    end if;
+  end loop;
+
+  -- Archived by completing the course: the retry is refused.
+  update bride set status = 'active' where id = '68100000-0000-4000-8000-000000000001';
+  perform complete_course('68200000-0000-4000-8000-000000000001', 2);
+  begin
+    perform test68.confirm('01');
+    raise exception 'FAIL: a retry confirmed a course completed since';
+  exception when no_data_found then null;
+  end;
+  if test68.state('01') is distinct from 'completed/completed/2' then
+    raise exception 'FAIL: a retry after completion left %', test68.state('01');
+  end if;
+  raise notice 'PASS: #68 a retry never reactivates a bride paused, archived or cancelled since';
+end $$;
+
+-- ---------- sessions: done and pinned untouched, planned moved, the rest created ----------
+reset role;
+insert into session (id, tenant_id, course_id, order_index, scheduled_at, status, is_pinned, location, duration_minutes, deleted_at, created_at)
+select ('68300000-0000-4000-8000-0000000000' || k)::uuid, '68000000-0000-4000-8000-0000000000a0',
+       '68200000-0000-4000-8000-000000000010', idx, '2031-04-01 15:00+00', st::session_status, pin, 'old', 45, del, now() + ord * interval '1 second'
+from (values
+  ('01', 1, 'done',      false, null::timestamptz, 1),
+  ('02', 1, 'planned',   false, null,              0),  -- beside a done one: not standing
+  ('03', 2, 'planned',   true,  null,              1),
+  ('04', 2, 'planned',   false, null,              0),  -- older, but beside a pinned one
+  ('05', 3, 'planned',   false, null,              0),  -- the one that moves
+  ('06', 4, 'cancelled', false, null,              0),  -- history: a new one is created
+  ('07', 5, 'planned',   false, now(),             0)   -- soft-deleted: likewise
+) v(k, idx, st, pin, del, ord);
+set role authenticated;
+do $$
+declare
+  r record; before text; ids uuid[];
+  keep constant text := $q$select string_agg(s::text, '|' order by s.id) from session s
+    where s.course_id = '68200000-0000-4000-8000-000000000010' and s.id::text like '68300000-%' and s.id::text not like '%05'$q$;
+  after text;
+begin
+  execute keep into before;
+  select * into r from confirm_schedule('68200000-0000-4000-8000-000000000010',
+    array[5, 1, 2, 3, 4],
+    array['2031-06-05 18:00 Asia/Jerusalem', '2031-06-01 18:00 Asia/Jerusalem', '2031-06-02 18:00 Asia/Jerusalem',
+          '2031-06-03 18:00 Asia/Jerusalem', '2031-06-04 18:00 Asia/Jerusalem']::timestamptz[]);
+  ids := r.session_ids;
+  execute keep into after;
+  if after is distinct from before then
+    raise exception 'FAIL: a done, pinned, cancelled or deleted session was altered';
+  end if;
+  -- input order: 5 (new), 3 (moved), 4 (new)
+  if (select string_agg(concat_ws(' ', s.order_index, s.scheduled_at at time zone 'UTC', s.status, s.location, s.duration_minutes, s.tenant_id = auth.uid()), '|' order by i.n)
+      from unnest(ids) with ordinality i(id, n) join session s on s.id = i.id) is distinct from
+     '5 2031-06-05 15:00:00 planned 60 t|3 2031-06-03 15:00:00 planned old 45 t|4 2031-06-04 15:00:00 planned 60 t'
+     or ids[2] is distinct from '68300000-0000-4000-8000-000000000005' then
+    raise exception 'FAIL: written sessions are wrong: %', ids;
+  end if;
+
+  -- given location and duration apply to moved ones; a null location clears it
+  select * into r from confirm_schedule('68200000-0000-4000-8000-000000000010', array[5, 3, 4],
+    array['2031-06-05', '2031-06-03', '2031-06-04']::timestamptz[], true, 'new', 90);
+  if r.session_ids is distinct from ids
+     or (select count(*) from session where id = any (ids) and location = 'new' and duration_minutes = 90) is distinct from 3 then
+    raise exception 'FAIL: location or duration not applied, or a retry changed the ids';
+  end if;
+  perform confirm_schedule('68200000-0000-4000-8000-000000000010', array[3], array['2031-06-03']::timestamptz[], true, null);
+  if (select count(*) from session where id = any (ids) and location is null and duration_minutes = 90) is distinct from 1 then
+    raise exception 'FAIL: a null location did not clear it, or a duration was lost';
+  end if;
+  raise notice 'PASS: #68 done and pinned sessions are untouched, planned ones move, new ones get database ids';
+end $$;
+
+-- ---------- atomicity: if the bride update fails, nothing is confirmed ----------
+reset role;
+create function pg_temp.reject_activate() returns trigger language plpgsql as
+  $t$ begin raise exception 'forced failure (#68)' using errcode = 'P0068'; end $t$;
+create trigger reject_activate before update on bride
+  for each row when (new.status = 'active') execute function pg_temp.reject_activate();
+set role authenticated;
+do $$
+begin
+  begin
+    perform test68.confirm('11');
+    raise exception 'FAIL: the forced bride failure did not reach the caller';
+  exception when sqlstate 'P0068' then null;
+  end;
+  if test68.state('11') is distinct from 'draft/lead/0' then
+    raise exception 'FAIL: confirmed without its bride: %', test68.state('11');
+  end if;
+  raise notice 'PASS: #68 sessions, course and bride are confirmed together or not at all';
+end $$;
+reset role;
+drop trigger reject_activate on bride;
+
+-- ---------- concurrency: the row locks ----------
+-- As in #14: connection 1 holds an uncommitted change, connection 2 must WAIT
+-- (pg_blocking_pids, not timing) and then act on what was committed.
+--   1. complete / confirm    : refused, no session lands on the completed course
+--   2. confirm / complete    : completion counts the new sessions
+--   3. confirm / confirm     : a double tap creates one set of sessions
+--   4. bride cancelled / confirm  : the bride lock; she stays cancelled
+--   5. course cancelled / confirm : the course lock; refused
+--   6. session done / confirm     : the session lock; its time is not rewritten
+insert into session (id, tenant_id, course_id, order_index, scheduled_at) values
+  ('68300000-0000-4000-8000-000000000026', '68000000-0000-4000-8000-0000000000a0', '68200000-0000-4000-8000-000000000026', 1, '2031-04-01 15:00+00');
+create extension dblink schema test68;
+do $$
+declare
+  conninfo text := format('dbname=%s user=%s port=%s host=%s',
+                          current_database(), current_user, current_setting('port'),
+                          split_part(current_setting('unix_socket_directories'), ',', 1));
+  complete constant text := 'select outcome || ''/'' || bride_status || ''/'' || outstanding_sessions from public.complete_course(''68200000-0000-4000-8000-0000000000%s'')';
+  confirm  constant text := 'select test68.confirm(''%s'')';
+  e record; c text; pid2 int; got text; waited boolean;
+begin
+  foreach c in array array['c68_1', 'c68_2'] loop
+    perform test68.dblink_connect(c, conninfo);
+    perform test68.dblink_exec(c, 'set role authenticated');
+    perform test68.dblink_exec(c, 'set request.jwt.claims = ''{"sub":"68000000-0000-4000-8000-0000000000a0"}''');
+  end loop;
+  select p into pid2 from test68.dblink('c68_2', 'select pg_backend_pid()') as t(p int);
+
+  for e in select * from (values
+      ('21', complete, confirm, 'P0002', 'completed/completed/0'),
+      ('22', confirm, complete, 'outstanding/active/2', 'active/active/2'),
+      ('23', confirm, confirm, 'active/2', 'active/active/2'),
+      ('24', 'update public.bride set status = ''cancelled'' where id = ''68100000-0000-4000-8000-0000000000%s'' returning ''x''', confirm, 'cancelled/2', 'active/cancelled/2'),
+      ('25', 'update public.course set status = ''cancelled'' where id = ''68200000-0000-4000-8000-0000000000%s'' returning ''x''', confirm, 'P0002', 'cancelled/lead/0'),
+      ('26', 'update public.session set status = ''done'' where id = ''68300000-0000-4000-8000-0000000000%s'' returning ''x''', confirm, 'active/1', 'active/active/2'))
+    v(k, first_sql, second_sql, expected, state)
+  loop
+    perform test68.dblink_exec('c68_1', 'begin');
+    perform * from test68.dblink('c68_1', format(e.first_sql, e.k)) as t(x text);
+    perform test68.dblink_send_query('c68_2', format(e.second_sql, e.k));
+    loop
+      waited := cardinality(pg_blocking_pids(pid2)) > 0;
+      exit when waited or test68.dblink_is_busy('c68_2') = 0;
+      perform pg_sleep(0.01);
+    end loop;
+    perform test68.dblink_exec('c68_1', 'commit');
+    begin
+      select r into got from test68.dblink_get_result('c68_2') as t(r text);
+    exception when others then got := sqlstate;
+    end;
+    perform * from test68.dblink_get_result('c68_2') as t(r text);  -- terminating empty set
+    if got is distinct from e.expected or waited is distinct from true or test68.state(e.k) is distinct from e.state then
+      raise exception 'FAIL: #68 concurrency %: got % (waited: %), state %; expected %, state %',
+        e.k, got, waited, test68.state(e.k), e.expected, e.state;
+    end if;
+  end loop;
+  if (select status || ' ' || (scheduled_at at time zone 'UTC') from session where id = '68300000-0000-4000-8000-000000000026')
+     is distinct from 'done 2031-04-01 15:00:00' then
+    raise exception 'FAIL: #68 a session marked done concurrently was rescheduled';
+  end if;
+
+  perform test68.dblink_disconnect('c68_1');
+  perform test68.dblink_disconnect('c68_2');
+  raise notice 'PASS: #68 confirmation and completion queue on each other, and no concurrent status is overwritten';
+end $$;
+drop schema test68 cascade;
+reset request.jwt.claims;
+-- =============================================================
+-- END #68
+-- =============================================================
