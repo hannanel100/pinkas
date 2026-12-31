@@ -35,6 +35,16 @@ export function uuidField(operation: string, row: Row, key: string): Uuid {
   return id;
 }
 
+export function uuidArrayField(operation: string, row: Row, key: string): Uuid[] {
+  const v = row[key];
+  if (!Array.isArray(v)) throw new DataAccessError(operation, "shape");
+  return v.map((item) => {
+    const id = parseUuid(item);
+    if (id === null) throw new DataAccessError(operation, "shape");
+    return id;
+  });
+}
+
 export function optionalUuidField(
   operation: string,
   row: Row,

@@ -8,7 +8,7 @@ import {
   reopenCourse,
   type NewCourse,
 } from "./courses";
-import { FakeClient, TENANT, UUID_RE, hasOp, opsOf } from "./testing/fake-client";
+import { FakeClient, TENANT, hasOp, opsOf } from "./testing/fake-client";
 
 const state = vi.hoisted(() => ({ client: undefined as unknown }));
 vi.mock("@/lib/supabase/user", () => ({ createUserClient: async () => state.client }));
@@ -108,8 +108,8 @@ const courseRow = (sessions: unknown[], status = "active") => ({
 });
 
 const sess = (over: Record<string, unknown>) => ({
-  id: S1, order_index: 1, scheduled_at: null, status: "planned", is_pinned: false, location: null,
-  duration_minutes: 60, deleted_at: null, ...over,
+  id: S1, order_index: 1, scheduled_at: null, status: "planned", is_pinned: false,
+  deleted_at: null, ...over,
 });
 
 describe("recomputeSchedule", () => {
@@ -138,53 +138,68 @@ describe("recomputeSchedule", () => {
   });
 });
 
+const confirmation = (over: Record<string, unknown> = {}) => ({
+  course_id: COURSE, bride_id: BRIDE, bride_status: "active", session_ids: [S2, S1], ...over,
+});
+const slot = (orderIndex: number, date: string) => ({ orderIndex, date: date as never });
+
 describe("confirmSchedule", () => {
-  it("moves unpinned planned sessions, creates the rest with server ids, never touches done/pinned", async () => {
-    fake.respond("course", {
-      data: courseRow(
-        [
-          sess({ id: S1, order_index: 1, status: "done", scheduled_at: "2026-09-20T15:00:00Z" }),
-          sess({ id: S2, order_index: 2, status: "planned", location: "בית" }),
-          sess({ id: OTHER, order_index: 3, status: "planned", is_pinned: true, scheduled_at: "2026-11-01T15:00:00Z" }),
-        ],
-        "draft",
-      ),
-    });
-    const result = await confirmSchedule({
-      courseId: COURSE,
-      time: "18:00",
-      slots: [
-        { orderIndex: 1, date: "2026-10-10" as never },
-        { orderIndex: 2, date: "2026-10-17" as never },
-        { orderIndex: 3, date: "2026-10-24" as never },
-        { orderIndex: 4, date: "2026-10-31" as never },
-      ],
-    });
-    expect(result.ok).toBe(true);
-
-    const upsert = fake.dataQueries.find((q) => q.table === "session" && opsOf(q, "upsert").length > 0)!;
-    const [rows, opts] = opsOf(upsert, "upsert")[0]! as [Record<string, unknown>[], unknown];
-    expect(opts).toEqual({ onConflict: "id" });
-    expect(rows.map((r) => r.order_index)).toEqual([2, 4]);
-    expect(rows[0]).toMatchObject({ id: S2, location: "בית", scheduled_at: "2026-10-17 18:00:00 Asia/Jerusalem" });
-    expect(rows[1]!.id).toMatch(UUID_RE);
-    expect([S1, S2, OTHER]).not.toContain(rows[1]!.id);
-    for (const r of rows) expect(r.tenant_id).toBe(TENANT);
-
-    const activate = fake.dataQueries.find((q) => q.table === "course" && opsOf(q, "update").length > 0)!;
-    expect(opsOf(activate, "update")[0]).toEqual([{ status: "active" }]);
-    expect(fake.accessLogRows).toEqual([expect.objectContaining({ bride_id: BRIDE, resource: "schedule", action: "update" })]);
+  it("is one RPC that sends no session id, and logs the bride", async () => {
+    fake.respondRpc("confirm_schedule", { data: [confirmation()] });
+    await expect(
+      confirmSchedule({ courseId: COURSE, time: "18:00", slots: [slot(4, "2026-10-31"), slot(2, "2026-10-17")] }),
+    ).resolves.toEqual({ ok: true, value: { sessionIds: [S2, S1], brideStatus: "active" } });
+    expect(fake.dataQueries).toHaveLength(0);
+    expect(fake.rpcs).toEqual([
+      {
+        name: "confirm_schedule",
+        args: {
+          p_course_id: COURSE,
+          p_order_indices: [4, 2],
+          p_scheduled_at: ["2026-10-31 18:00:00 Asia/Jerusalem", "2026-10-17 18:00:00 Asia/Jerusalem"],
+          p_set_location: false,
+          p_location: null,
+          p_duration_minutes: null,
+        },
+      },
+    ]);
+    expect(fake.accessLogRows).toEqual([
+      expect.objectContaining({ tenant_id: TENANT, bride_id: BRIDE, resource: "schedule", action: "update" }),
+    ]);
   });
 
-  it("rejects duplicate indices, bad times and completed courses", async () => {
-    await expect(
-      confirmSchedule({ courseId: COURSE, time: "18:00", slots: [
-        { orderIndex: 1, date: "2026-10-10" as never }, { orderIndex: 1, date: "2026-10-11" as never }] }),
-    ).resolves.toStrictEqual({ ok: false });
-    await expect(confirmSchedule({ courseId: COURSE, time: "6pm", slots: [] })).resolves.toStrictEqual({ ok: false });
-    fake.respond("course", { data: courseRow([], "completed") });
+  it("tells a location left alone from one that is cleared", async () => {
+    for (const [location, set, sent] of [["  בית ", true, "בית"], [null, true, null], ["  ", true, null], [undefined, false, null]] as const) {
+      fake.respondRpc("confirm_schedule", { data: [confirmation()] });
+      await confirmSchedule({ courseId: COURSE, time: "18:00", slots: [], location, durationMinutes: 90 });
+      expect(fake.rpcs.at(-1)!.args).toMatchObject({ p_set_location: set, p_location: sent, p_duration_minutes: 90 });
+    }
+  });
+
+  it("reports a cancelled bride: confirmed, and still cancelled", async () => {
+    fake.respondRpc("confirm_schedule", { data: [confirmation({ bride_status: "cancelled" })] });
+    await expect(confirmSchedule({ courseId: COURSE, time: "18:00", slots: [] })).resolves.toMatchObject({
+      ok: true,
+      value: { brideStatus: "cancelled" },
+    });
+  });
+
+  it("is a bare { ok: false } for a course that is not hers or not open, and for bad input", async () => {
+    fake.respondRpc("confirm_schedule", { error: { code: "P0002" } });
     await expect(confirmSchedule({ courseId: COURSE, time: "18:00", slots: [] })).resolves.toStrictEqual({ ok: false });
+    for (const bad of [
+      { courseId: "nope" }, { time: "6pm" }, { durationMinutes: 0 },
+      { slots: [slot(1, "2026-10-10"), slot(1, "2026-10-11")] }, { slots: [slot(0, "2026-10-10")] }, { slots: [slot(1, "2026-02-30")] },
+    ]) {
+      await expect(confirmSchedule({ courseId: COURSE, time: "18:00", slots: [], ...bad })).resolves.toStrictEqual({ ok: false });
+    }
+    expect(fake.rpcs).toHaveLength(1);
     expect(fake.accessLogRows).toHaveLength(0);
+  });
+
+  it("throws on any other database error", async () => {
+    fake.respondRpc("confirm_schedule", { error: { code: "22023" } });
+    await expect(confirmSchedule({ courseId: COURSE, time: "18:00", slots: [] })).rejects.toThrow("rpc.confirm_schedule failed (22023).");
   });
 });
 
